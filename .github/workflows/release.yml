@@ -1,0 +1,122 @@
+# Release of kontiguity on PyPI.
+#
+#   1. set the version in pyproject.toml AND src/kontiguity/__init__.py (e.g. 0.6.1), commit, push;
+#   2. tag and push the tag:  git tag v0.6.1 && git push origin v0.6.1
+#   -> unit tests (tests.yml), build (sdist + wheel), checks, upload to PyPI, GitHub release with the files.
+#
+# Manual run (Actions tab > "Release on PyPI" > Run workflow): tests + build, and an upload to TestPyPI or
+# PyPI as chosen.
+#
+# One-time setup ("trusted publishing", no token stored in GitHub):
+#   * on pypi.org (and test.pypi.org for the trial runs): project kontiguity > Publishing > add a GitHub
+#     publisher: owner Mae-4815162342, repository kontiguity, workflow release.yml, environment pypi
+#     (testpypi for TestPyPI); a project that does not exist yet: "pending publisher" in your account;
+#   * on GitHub: Settings > Environments: create "pypi" and "testpypi" (optionally with required reviewers).
+name: Release on PyPI
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Where to upload"
+        type: choice
+        options: [testpypi, pypi, none]
+        default: testpypi
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Unit tests
+    uses: ./.github/workflows/tests.yml
+
+  build:
+    name: Build and check
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Version of the tag = version of the package
+        run: |
+          v=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          i=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' src/kontiguity/__init__.py)
+          echo "pyproject.toml: $v, __init__.py: $i, ref: $GITHUB_REF_NAME"
+          [ "$v" = "$i" ] || { echo "::error::version $v in pyproject.toml but $i in src/kontiguity/__init__.py"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$v" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the package version v$v"; exit 1
+          fi
+      - name: Build
+        run: |
+          python -m pip install --upgrade build twine
+          rm -rf dist
+          python -m build
+          twine check --strict dist/*
+          ls -l dist
+      - name: The wheel installs and runs
+        run: |
+          python -m pip install dist/*.whl
+          kontiguity --version
+          python -c "from importlib.resources import files; assert files('kontiguity').joinpath('workflow', 'Snakefile').is_file()"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: dist
+          path: dist/
+
+  pypi:
+    name: Upload to PyPI
+    needs: build
+    if: github.ref_type == 'tag' || inputs.target == 'pypi'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/kontiguity
+    permissions:
+      id-token: write          # trusted publishing
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  testpypi:
+    name: Upload to TestPyPI
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/kontiguity
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  github-release:
+    name: GitHub release
+    needs: pypi
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: dist
+          path: dist/
+      - name: Release with the files and generated notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "kontiguity ${GITHUB_REF_NAME#v}" --generate-notes

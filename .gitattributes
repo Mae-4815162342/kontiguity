@@ -1,4 +1,8 @@
-*.fq.gz filter=lfs diff=lfs merge=lfs -text
-*.fast filter=lfs diff=lfs merge=lfs -text
-*.fa filter=lfs diff=lfs merge=lfs -text
-*.bt2 filter=lfs diff=lfs merge=lfs -text
+# No Git LFS: the tests need no large data (tests/data holds small plain files, the end-to-end test
+# simulates its reads). A file tracked by LFS whose object was never uploaded blocks every push (GH008).
+* text=auto
+*.gz binary
+*.zst binary
+*.png binary
+*.mcool binary
+LICENSE -text

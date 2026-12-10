@@ -1,0 +1,67 @@
+# kontiguity workflow (written by 'kontiguity workflow'; do not edit: run 'kontiguity workflow' again instead).
+#
+# One rule, one job type per row of <outdir>/jobs.tsv ('kontiguity plan'):
+#   align-wgs  one per WGS run (part) not covered by Logan     -> contigs of the unit
+#   contigs    one per unit (reference, assembly, filter, index) -> align-hic jobs of the unit
+#   align-hic  one per Hi-C run (part)                         -> analyse of the unit
+#   analyse    one per unit (contact map, classify, describe, finalize)
+# Each job runs 'kontiguity job <job> -o <outdir> -u <unit> [--run R --part K]', which skips the steps
+# already done: a job started again after a failure (or by a new Snakemake run) resumes where it stopped.
+# Flags: <outdir>/workflow/flags/<job_id>.done; job logs: <outdir>/workflow/logs/<job_id>.log
+# Only some units or species:  --config units=Species_a,Species_b/GCA_1.1
+import os
+import shlex
+
+import pandas as pd
+
+OUT = os.path.abspath(config["outdir"])
+KONTIGUITY = config.get("kontiguity") or "kontiguity"
+SETUP = (config.get("setup") or "").strip()
+JOBS = pd.read_csv(os.path.join(OUT, "jobs.tsv"), sep="\t", dtype=str, keep_default_na=False).set_index("job_id")
+FLAGS = os.path.join(OUT, "workflow", "flags")
+LOGS = os.path.join(OUT, "workflow", "logs")
+
+
+def flag(jid):
+    return os.path.join(FLAGS, f"{jid}.done")
+
+
+def command(jid):
+    j = JOBS.loc[jid]
+    cmd = f"{KONTIGUITY} job {j['job']} -o {shlex.quote(OUT)} -u {shlex.quote(j['unit'])}"
+    if j["run"]:
+        cmd += f" --run {shlex.quote(j['run'])} --part {int(j['part'])}"
+    return (SETUP + " && " if SETUP else "") + cmd
+
+
+wildcard_constraints:
+    jid="[^/]+",
+
+
+UNITS = [u for u in str(config.get("units") or "").split(",") if u]
+TARGETS = JOBS[(JOBS.job == "analyse") & (JOBS.unit.isin(UNITS) | JOBS.species.isin(UNITS) if UNITS else True)]
+if UNITS and TARGETS.empty:
+    raise ValueError(f"--config units={','.join(UNITS)}: no such unit or species in {OUT}/jobs.tsv")
+
+
+rule all:
+    input:
+        [flag(j) for j in TARGETS.index],
+
+
+rule job:
+    input:
+        lambda wc: [flag(a) for a in JOBS.at[wc.jid, "after"].split(",") if a],
+    output:
+        os.path.join(FLAGS, "{jid}.done"),
+    log:
+        os.path.join(LOGS, "{jid}.log"),
+    threads: lambda wc: int(JOBS.at[wc.jid, "threads"])
+    resources:
+        mem_mb=lambda wc: int(float(JOBS.at[wc.jid, "mem_gb"]) * 1024),
+        runtime=lambda wc: int(float(JOBS.at[wc.jid, "hours"]) * 60),
+    params:
+        cmd=lambda wc: command(wc.jid),
+    shell:
+        # threads actually granted (fewer than jobs.tsv asks when Snakemake has fewer cores)
+        "{params.cmd} -t {threads} > {log} 2>&1 && touch {output}"

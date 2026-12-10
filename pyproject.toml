@@ -1,10 +1,10 @@
 [build-system]
-requires = ["hatchling", "hatch-vcs"]
+requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
 name = "kontiguity"
-version = "0.0.2"
+version = "0.6.0"
 authors = [
   { name="Maelys Delouis", email="maelys.delouis@pasteur.fr" },
 ]
@@ -24,36 +24,35 @@ classifiers = [
 license = {text = "CC BY-NC 4.0"}
 license-files = ["LICENSE"]
 dependencies = [
-  "click>=8.4.2",
+  "click>=8.1",
   "numpy",
+  "scipy",
   "pandas>=1.5.0",
+  "h5py",
+  "networkx>=3.0",
+  "matplotlib",
+  "pyyaml",
+  "requests>=2.31",
   "cooler>=0.10.4",
-  "requests>=2.34.2",
-  "hicstuff>3.2.5"
+  "hicstuff>=3.2.5",
+  "sralign>=0.2.1",
+  "pysam",
+  "biopython"
 ]
 
 [project.optional-dependencies]
 test = [
-    "pytest",
+    "pytest>=7",
     "pytest-cov",
-    "pytest-pylint",
-    "pytest-order",
-    "codecov",
-    "pylint",
-    "ruff",
+    "pyflakes",
 ]
 dev = [
     "kontiguity[test]",
-    "hatch",
-    "hatchling", 
-    "mypy",
-    "black",
+    "build",
     "twine",
-    "ipython"
 ]
 
 [tool.pytest.ini_options]
-markers = ["order: mark test to run in a specific order"]
 minversion = "7"
 log_cli_level = "INFO"
 xfail_strict = true
@@ -61,13 +60,13 @@ addopts = [
     "-ra",
     "--strict-config",
     "--strict-markers",
-    "--cov=hicue",
-    "--cov-config=pyproject.toml",
-    "--cov-report=term-missing",
-    "--cov-report=html",
-    "--cov-report=xml",
 ]
-filterwarnings = ["ignore::PendingDeprecationWarning"]
+# coverage (needs pytest-cov): pytest --cov=kontiguity --cov-report=term-missing
+filterwarnings = [
+    "ignore::PendingDeprecationWarning",
+    # test_config_concurrent_writes forks on purpose (concurrent writers of the configuration)
+    "ignore:This process .* is multi-threaded:DeprecationWarning",
+]
 testpaths = ["tests"]
 
 [tool.coverage.run]
@@ -85,7 +84,7 @@ Homepage = "https://github.com/Mae-4815162342/kontiguity"
 Issues = "https://github.com/Mae-4815162342/kontiguity/issues"
 
 [project.scripts]
-kontiguity = "kontiguity.cli.cli:cli"
+kontiguity = "kontiguity.cli.main:cli"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/kontiguity"]
@@ -94,5 +93,8 @@ packages = ["src/kontiguity"]
 exclude = [
     "tests",
     ".venv",
-    "test_data"
+    "dist",
+    ".github",
+    ".vscode",
+    ".ipynb_checkpoints",
 ]
