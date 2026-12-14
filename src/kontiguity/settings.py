@@ -55,6 +55,9 @@ DEFAULTS = {
         "sequence_types": ["chromosome", "organelle", "unlocalized", "unplaced", "scaffold", "contig"],
         "wget_tries": 5,
         "wget_timeout": 120,
+        # the ENA FASTA of an assembly is made on the fly (no size known): a download cut early is only seen
+        # when its gzip stream is checked; it is then done again, up to download_attempts times
+        "download_attempts": 5,
     },
     # ---------------------------------------------------------------- reads (never downloaded: streamed)
     "reads": {

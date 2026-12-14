@@ -87,44 +87,58 @@ def _tax_ids(tax):
     return [t for t in re.split(r"[^0-9]+", _txt(tax)) if t]
 
 
-def _ena(result, tax_id, fields, tries=4):
-    """ENA portal search by taxon (or several taxa); fields that ENA does not know are dropped one by one,
-    transient errors (5xx, 429, timeouts) are retried. Raises RuntimeError on failure."""
+ENA_PAGE = 5000      # records per ENA search request: a species with tens of thousands of runs (model organisms)
+                     # in one answer was cut by the server (truncated JSON)
+
+
+def _ena(result, tax_id, fields, tries=4, page=None):
+    """ENA portal search by taxon (or several taxa), in pages of ENA_PAGE records (sorted by the first field,
+    offset); fields that ENA does not know are dropped one by one, transient errors (5xx, 429, timeouts, an
+    answer cut before its end) are retried. Raises RuntimeError on failure."""
     import time
+    page = page or ENA_PAGE
     ids = _tax_ids(tax_id)
     if not ids:
         return []
     query = " OR ".join(f"tax_eq({t})" for t in ids)
     fields = list(fields)
-    attempt = 0
+    attempt, records = 0, []
+
+    def retry(why):
+        nonlocal attempt
+        attempt += 1
+        if attempt >= tries:
+            raise RuntimeError(f"ENA search failed ({result}, {query}, offset {len(records)}): {why}")
+        time.sleep(2 * attempt)
+
     while fields:
         try:
             r = requests.get(ENA_SEARCH, params=dict(result=result, query=query, fields=",".join(fields),
-                                                      format="json", limit=0), timeout=120)
+                                                      format="json", limit=page, offset=len(records),
+                                                      sortFields=fields[0]), timeout=120)
         except requests.RequestException as e:
-            attempt += 1
-            if attempt >= tries:
-                raise RuntimeError(f"ENA search failed ({result}, {query}): {e}")
-            time.sleep(2 * attempt)
+            retry(e)
             continue
         if r.status_code == 204 or not r.text.strip():
-            return []
+            break
         if r.status_code == 400 and len(fields) > 1:   # unknown field: retry without the last optional one
-            fields = fields[:-1]
+            fields, records = fields[:-1], []
             continue
         if r.status_code >= 500 or r.status_code == 429:
-            attempt += 1
-            if attempt >= tries:
-                raise RuntimeError(f"ENA search failed ({result}, {query}): HTTP {r.status_code}")
-            time.sleep(2 * attempt)
+            retry(f"HTTP {r.status_code}")
             continue
         if r.status_code != 200:
             raise RuntimeError(f"ENA search failed ({result}, {query}): HTTP {r.status_code} {r.text[:200]}")
         try:
-            return r.json()
-        except ValueError:
-            raise RuntimeError(f"ENA search: not JSON ({result}, {query}): {r.text[:200]}")
-    return []
+            got = r.json()
+        except ValueError:                             # answer cut by the server
+            retry(f"not JSON ({len(r.text):,} characters): {r.text[:120]} ... {r.text[-80:]}")
+            continue
+        records += got
+        attempt = 0
+        if len(got) < page:
+            break
+    return records
 
 
 _PORTAL_DETAIL = {"ok": 0, "failed": 0}

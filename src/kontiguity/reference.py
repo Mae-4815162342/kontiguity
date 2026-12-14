@@ -5,6 +5,7 @@ renamed to their accession and typed (chromosome, organelle, ...). The index use
 on it is built by kontiguity.retrieve (only when a WGS run has to be aligned).
 """
 import os
+import time
 
 import pandas as pd
 
@@ -28,11 +29,7 @@ def load_reference(lay, cfg, logger):
     else:  # any other value is treated as an ENA/INSDC assembly accession (GCA_..., GCF_...)
         if not ASSEMBLY_RE.match(ref):
             logger.warning(f"[prepare:{lay.unit}] '{ref}' is not a file and does not look like GCA_/GCF_; trying ENA anyway")
-        require("wget")
-        src = os.path.join(lay.ref_dir, "download.fa.gz")
-        url = cfg["urls"]["ena_fasta"].format(acc=ref)
-        run(f"wget -q --tries={cfg['reference']['wget_tries']} --timeout={cfg['reference']['wget_timeout']} -O {src}.part '{url}' "
-            f"&& mv {src}.part {src}", log, logger)
+        src = download_assembly(ref, os.path.join(lay.ref_dir, "download.fa.gz"), cfg, log, logger, lay.unit)
 
     user_types = read_chroms_table(row.get("chroms", "")) if row.get("chroms") else None
     keep_types = set(cfg["reference"]["sequence_types"])
@@ -56,6 +53,30 @@ def load_reference(lay, cfg, logger):
         os.remove(src)
     n_chr = sum(r["sequence_type"] == "chromosome" for r in rows)
     logger.info(f"[prepare:{lay.unit}] reference: {len(rows)} sequences ({n_chr} chromosomes)")
+
+
+def download_assembly(acc, dest, cfg, log, logger, unit=""):
+    """Downloads an assembly from the ENA browser API (gzipped FASTA). The file is made on the fly, without
+    Content-Length: a connection closed early looks like a complete download to wget (a large assembly then
+    ended with 'Compressed file ended before the end-of-stream marker'). So the gzip stream is checked
+    (gzip -t) and the download done again, up to reference.download_attempts times."""
+    require("wget", "gzip")
+    url = cfg["urls"]["ena_fasta"].format(acc=acc)
+    ref_cfg = cfg["reference"]
+    attempts = int(ref_cfg.get("download_attempts", 5))
+    for i in range(1, attempts + 1):
+        run(f"wget -q --tries={ref_cfg['wget_tries']} --timeout={ref_cfg['wget_timeout']} -O {dest}.part '{url}'",
+            log, logger)
+        size = os.path.getsize(dest + ".part")
+        if run(f"gzip -t {dest}.part", log, logger, check=False) == 0:
+            os.replace(dest + ".part", dest)
+            return dest
+        logger.warning(f"[prepare:{unit}] {acc}: download incomplete ({size:,} bytes, gzip stream cut), "
+                       f"attempt {i}/{attempts}")
+        os.remove(dest + ".part")
+        if i < attempts:
+            time.sleep(min(300, 30 * i))
+    raise StepError(f"{unit}: {acc}: the assembly download from ENA was cut {attempts} times ({url})")
 
 
 def read_chroms_table(path):

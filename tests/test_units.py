@@ -707,3 +707,63 @@ def test_stream_checks_resumed_bytes(monkeypatch):
         ks.stream(url, io.BytesIO(), retries=5, log=io.StringIO(), md5="0" * 32)
     assert e.value.code == 3
     srv.shutdown()
+
+
+def test_ena_search_pages_and_cut_answers(monkeypatch):
+    """dtol: ENA searches go by pages (offset), and an answer cut by the server (not JSON) is asked again."""
+    import json as _json
+    import kontiguity.dtol as D
+    rows = [{"run_accession": f"ERR{i:07d}", "library_strategy": "WGS"} for i in range(12)]
+    calls = []
+
+    class R:
+        def __init__(self, text):
+            self.status_code, self.text = 200, text
+
+        def json(self):
+            return _json.loads(self.text)
+
+    def get(url, params, timeout):
+        calls.append(params["offset"])
+        text = _json.dumps(rows[params["offset"]:params["offset"] + params["limit"]])
+        if len(calls) == 2:
+            text = text[:len(text) // 2]               # the second answer is cut
+        return R(text)
+
+    monkeypatch.setattr(D.requests, "get", get)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    got = D._ena("read_run", "3702", D.RUN_FIELDS, page=5)
+    assert got == rows and calls == [0, 5, 5, 10], calls
+
+
+def test_reference_download_checked(tmp_path, monkeypatch):
+    """prepare: an assembly download cut early (no Content-Length, wget sees no error) is detected by gzip -t
+    and done again."""
+    import gzip
+    import http.server
+    import logging
+    import threading
+    import kontiguity.reference as R
+    body = gzip.compress(b">ENA|OX1|OX1.1 Testus testus chromosome: 1\n" + b"ACGT" * 50000 + b"\n")
+    st = {"n": 0}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            st["n"] += 1
+            self.send_response(200)
+            self.send_header("Connection", "close")    # no Content-Length, as the ENA browser API
+            self.end_headers()
+            self.wfile.write(body[:len(body) // 3] if st["n"] == 1 else body)
+
+    monkeypatch.setattr(R.time, "sleep", lambda s: None)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    cfg = {"urls": {"ena_fasta": f"http://127.0.0.1:{srv.server_address[1]}/{{acc}}.fa.gz"},
+           "reference": {"wget_tries": 1, "wget_timeout": 10, "download_attempts": 3}}
+    dest = str(tmp_path / "download.fa.gz")
+    R.download_assembly("GCA_1.1", dest, cfg, str(tmp_path / "log"), logging.getLogger("t"))
+    assert st["n"] == 2 and open(dest, "rb").read() == body
+    srv.shutdown()

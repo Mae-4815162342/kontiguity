@@ -871,6 +871,11 @@ sequence with artificial, very sharp contact hotspots: it is **not expected** to
   sralign >= 0.2.4 downloads the one-part runs itself (`--sra ACC --source ena`: resumes checked with a
   256 kB overlap, ENA's MD5 checked; it used to stop with "corrupt deflate stream" on a bad resume), the
   parts of split runs and the Hi-C reads go through kontiguity.stream (same checks);
+  assembly downloads checked (`gzip -t`): the ENA FASTA is made on the fly without Content-Length, so a
+  connection closed early looked complete to wget ("Compressed file ended before the end-of-stream
+  marker"); it is downloaded again, up to `reference.download_attempts` (5) times; `kontiguity dtol`
+  searches ENA by pages of 5,000 records (a species with tens of thousands of runs, e.g. Arabidopsis
+  thaliana or Rattus norvegicus, got an answer cut by the server and was left out) and retries cut answers;
   a stream read through `<(...)` that fails now fails the job (pipefail does not see it: the read bin was
   silently incomplete);
 
