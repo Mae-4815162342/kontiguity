@@ -30,7 +30,7 @@ from kontiguity.samples import reads_of, is_sra
 from kontiguity.utils.runner import StepError, atomic_write
 
 RUNS_NAME = "runs.tsv"
-RUN_COLS = ["species", "kind", "run", "source", "layout", "tech", "files", "urls", "bases", "parts", "logan"]
+RUN_COLS = ["species", "kind", "run", "source", "layout", "tech", "files", "urls", "bases", "parts", "logan", "md5"]
 
 
 # ------------------------------------------------------------------ the run table
@@ -62,27 +62,36 @@ def _local_bases(files):
 
 
 def ena_info(acc, cfg, timeout=60):
-    """ENA filereport of one run -> dict(urls, layout, bases, platform) (urls empty: no fastq at ENA), or None
-    when ENA could not be asked (no network, server error)."""
+    """ENA filereport of one run -> dict(urls, md5, layout, bases, platform) (urls empty: no fastq at ENA), or
+    None when ENA could not be asked (no network, server error). md5: the MD5 of each file (';'), checked at
+    the end of each read stream."""
+    url = cfg["urls"]["ena_filereport"].format(acc=acc)
+    if "fastq_md5" not in url and "fields=" in url:         # configurations written before 0.6.0
+        url = url.replace("fields=", "fields=fastq_md5,", 1)
     try:
-        r = requests.get(cfg["urls"]["ena_filereport"].format(acc=acc), timeout=timeout)
+        r = requests.get(url, timeout=timeout)
     except requests.RequestException:
         return None
     if r.status_code >= 500 or r.status_code in (401, 403, 429):
         return None
     lines = [l.split("\t") for l in r.text.strip().splitlines()] if r.ok else []
     if len(lines) < 2:                       # unknown to ENA (empty report / 204 / 404)
-        return dict(urls=[], layout="", bases=0, platform="")
+        return dict(urls=[], md5="", layout="", bases=0, platform="")
     rec = dict(zip(lines[0], lines[1] + [""] * (len(lines[0]) - len(lines[1]))))
-    urls = [u if u.startswith(("http://", "https://", "ftp://")) else "https://" + u
-            for u in rec.get("fastq_ftp", "").split(";") if u]
-    pair = sorted(u for u in urls if u.endswith(("_1.fastq.gz", "_2.fastq.gz")))
-    urls = pair if len(pair) == 2 else urls[:1]          # ACC_1/ACC_2 (+ an optional ACC.fastq.gz of singletons)
+    ftp = rec.get("fastq_ftp", "").split(";")
+    sums = rec.get("fastq_md5", "").split(";")
+    sums = dict(zip(ftp, sums)) if len(sums) == len(ftp) else {}
+    files = [(u if u.startswith(("http://", "https://", "ftp://")) else "https://" + u, sums.get(u, ""))
+             for u in ftp if u]
+    pair = sorted(f for f in files if f[0].endswith(("_1.fastq.gz", "_2.fastq.gz")))
+    files = pair if len(pair) == 2 else files[:1]        # ACC_1/ACC_2 (+ an optional ACC.fastq.gz of singletons)
+    urls = [u for u, _ in files]
+    md5 = ";".join(m for _, m in files) if all(m for _, m in files) else ""
     try:
         bases = int(rec.get("base_count") or 0)
     except ValueError:
         bases = 0
-    return dict(urls=urls, layout=(rec.get("library_layout") or "").upper(), bases=bases,
+    return dict(urls=urls, md5=md5, layout=(rec.get("library_layout") or "").upper(), bases=bases,
                 platform=rec.get("instrument_platform", ""))
 
 
@@ -90,14 +99,14 @@ def _row(species, kind, e, cfg, network):
     from kontiguity import logan
     row = dict(species=species, kind=kind, run=e["id"], source="", layout=e.get("layout", ""),
                tech=e.get("tech", "auto") if kind == "wgs" else "hic", files=":".join(e["files"]), urls="",
-               bases="", parts="1", logan="")
+               bases="", parts="1", logan="", md5="")
     if e["files"]:
         row.update(source="local", bases=str(_local_bases(e["files"])),
                    layout="PAIRED" if len(e["files"]) == 2 else "SINGLE")
     else:
         info = ena_info(e["id"], cfg) if network else None
         if info and info["urls"]:
-            row.update(source="ena", urls=";".join(info["urls"]), bases=str(info["bases"] or ""),
+            row.update(source="ena", urls=";".join(info["urls"]), md5=info["md5"], bases=str(info["bases"] or ""),
                        layout=row["layout"] or info["layout"] or ("PAIRED" if len(info["urls"]) == 2 else "SINGLE"))
             if len(info["urls"]) == 1 and row["layout"] == "PAIRED":
                 row["source"] = "sra"     # paired run in a single ENA file: decoded by fastq-dump instead
@@ -166,12 +175,18 @@ def runs_of(lay, kind):
 
 
 def resolve(run, cfg):
-    """Fills the source of a run left unresolved by an offline plan (ENA, or fastq-dump)."""
+    """Fills the source of a run left unresolved by an offline plan (ENA, or fastq-dump), and the MD5 of the ENA
+    files when the run table has none (planned before 0.6.0)."""
+    if run["source"] == "ena" and not run.get("md5"):
+        info = ena_info(run["run"], cfg)
+        if info and info["md5"] and ";".join(info["urls"]) == run["urls"]:
+            return dict(run, md5=info["md5"])
+        return run
     if run["source"]:
         return run
     info = ena_info(run["run"], cfg)
     if info and info["urls"] and not (len(info["urls"]) == 1 and run["layout"] == "PAIRED"):
-        return dict(run, source="ena", urls=";".join(info["urls"]),
+        return dict(run, source="ena", urls=";".join(info["urls"]), md5=info["md5"],
                     layout=run["layout"] or ("PAIRED" if len(info["urls"]) == 2 else "SINGLE"))
     return dict(run, source="sra")
 
@@ -224,8 +239,10 @@ def fastq_stream(run, mate, cfg):
         return gzcat(files[mate - 1])
     if run["source"] == "ena":    # resumable stream (kontiguity.stream): survives dropped connections
         urls = [u for u in run["urls"].split(";") if u]
+        sums = (run.get("md5") or "").split(";")
+        check = f" --md5 {sums[mate - 1]}" if len(sums) == len(urls) and sums[mate - 1] else ""
         import sys
-        return (f"{shlex.quote(sys.executable)} -m kontiguity.stream --retries {cfg['reads']['curl_retries']} "
+        return (f"{shlex.quote(sys.executable)} -m kontiguity.stream --retries {cfg['reads']['curl_retries']}{check} "
                 f"{shlex.quote(urls[mate - 1])} | {gzcat()}")
     if run["source"] == "sra":
         sel = "" if run.get("layout") != "PAIRED" else \

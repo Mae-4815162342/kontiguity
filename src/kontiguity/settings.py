@@ -72,7 +72,7 @@ DEFAULTS = {
         "skip_reads_if_available": True,
         "url": "https://s3.amazonaws.com/logan-pub/c/{acc}/{acc}.contigs.fa.zst",
     },
-    # ---------------------------------------------------------------- read alignment (sralign, minimap2)
+    # ---------------------------------------------------------------- read alignment (sralign)
     "align": {
         # short reads: sralign (https://github.com/Mae-4815162342/sralign), bowtie2 presets and MAPQ.
         # WGS read bin: local mode (10x barcodes and adapters are clipped instead of failing the read)
@@ -86,7 +86,10 @@ DEFAULTS = {
         "hic_preset_no_motif": "very-sensitive-local",
         "min_mapq": 10,                  # hicstuff -q: 30 before kontiguity 0.6 (iterative / cutsite mapping)
         "gpu": "auto",                   # sralign --gpu
-        # long reads (HiFi, CLR, ONT): minimap2, streamed too; reads < 50 % aligned also go to the read bin
+        # long reads (HiFi, CLR, ONT): sralign too, local mode; unmapped reads and reads with less than 50 %
+        # of their length aligned (a read spanning a sequence absent from the reference is clipped) go to
+        # the read bin
+        "long_read_preset": "very-sensitive-local",
         "long_read_max_aligned": 0.5,
     },
     # ---------------------------------------------------------------- retrieve (assembly)
@@ -211,7 +214,7 @@ DEFAULTS = {
     # ---------------------------------------------------------------- remote services
     "urls": {
         "ena_filereport": ("https://www.ebi.ac.uk/ena/portal/api/filereport?accession={acc}&result=read_run"
-                           "&fields=run_accession,fastq_ftp,fastq_bytes,library_layout,instrument_platform,"
+                           "&fields=run_accession,fastq_ftp,fastq_md5,fastq_bytes,library_layout,instrument_platform,"
                            "read_count,base_count&format=tsv"),
         "ena_fasta": "https://www.ebi.ac.uk/ena/browser/api/fasta/{acc}?download=true&gzip=true",
         "dtol": "https://portal.darwintreeoflife.org/api/data_portal",

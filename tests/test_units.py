@@ -572,7 +572,7 @@ def test_centromere_detection_synthetic(tmp_path):
     assert len(t) == 0
 
 
-def test_resumable_stream():
+def test_resumable_stream(monkeypatch):
     """kontiguity.stream: identical bytes when the server drops the connection, with and without Range support."""
     import http.server
     import io
@@ -610,7 +610,100 @@ def test_resumable_stream():
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         out = io.BytesIO()
         import kontiguity.stream as ks
-        ks.time.sleep = lambda s: None                            # no back-off in the test
+        monkeypatch.setattr(ks.time, "sleep", lambda s: None)    # no back-off in the test
         stream(f"http://127.0.0.1:{srv.server_address[1]}/x", out, retries=5, log=io.StringIO())
         srv.shutdown()
         assert out.getvalue() == data and state["n"] == 4, (range_ok, state["n"], len(out.getvalue()))
+
+
+def test_stream_fatal_errors(monkeypatch):
+    """kontiguity.stream: a missing file (HTTP 404) or an HTML page instead of gzip data stop at once."""
+    import http.server
+    import io
+    import threading
+    import kontiguity.stream as ks
+    calls = {"n": 0}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            calls["n"] += 1
+            if self.path.startswith("/missing"):
+                self.send_error(404)
+                return
+            body = b"<html>maintenance</html>"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    monkeypatch.setattr(ks.time, "sleep", lambda s: None)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    for path, msg in (("/missing/r.fastq.gz", "HTTP 404"), ("/page/r.fastq.gz", "not gzip")):
+        calls["n"], log = 0, io.StringIO()
+        with pytest.raises(SystemExit):
+            ks.stream(base + path, io.BytesIO(), retries=5, log=log)
+        assert calls["n"] == 1 and msg in log.getvalue(), (path, calls, log.getvalue())
+    srv.shutdown()
+
+
+def test_run_names_failed_commands(tmp_path):
+    """run(): the error names the commands of the pipeline that failed and shows the side logs."""
+    from kontiguity.utils.runner import run, StepError, pipeline_names
+    assert pipeline_names("python3 -m kontiguity.stream u | pigz -dc | mawk '{ if (a || b) print }' "
+                          "| tee >(samtools stats - > s) | gzip -1 > o") == \
+        ["kontiguity.stream", "pigz", "mawk", "tee", "gzip"]
+    log = str(tmp_path / "a.log")
+    with pytest.raises(StepError) as e:
+        run(f"printf abc | gzip -dc 2>/dev/null | (echo boom >> {log}.minimap2; cat) | wc -c > /dev/null", log)
+    msg = str(e.value)
+    assert "failed in the pipeline: gzip (exit 1)" in msg and "boom" in msg and "a.log.minimap2" in msg, msg
+    assert run("seq 1 10 | cat > /dev/null", log) == 0 and not (tmp_path / "a.log.status").exists()
+
+
+def test_stream_checks_resumed_bytes(monkeypatch):
+    """kontiguity.stream: a server answering a Range request with other bytes (shifted, as seen at ENA) is caught
+    by the overlap check and the stream goes on correctly from the whole file; the MD5 is checked at the end."""
+    import hashlib
+    import http.server
+    import io
+    import threading
+    import kontiguity.stream as ks
+    data = bytes((i * 7 + i // 251) % 256 for i in range(3_000_000))
+    st = {"n": 0}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            st["n"] += 1
+            rg = self.headers.get("Range")
+            start = int(rg.split("=")[1].split("-")[0]) if rg else 0
+            sent = start + 4096 if rg else 0              # wrong bytes behind a right Content-Range
+            self.send_response(206 if rg else 200)
+            if rg:
+                self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
+            self.send_header("Content-Length", str(len(data) - start))
+            self.end_headers()
+            body = data[sent:] + bytes(sent - start)
+            self.wfile.write(body[:2_500_000] if st["n"] == 1 else body)  # first connection dropped
+            self.close_connection = True
+
+    monkeypatch.setattr(ks.time, "sleep", lambda s: None)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}/r.bin"
+    out, log = io.BytesIO(), io.StringIO()
+    ks.stream(url, out, retries=5, log=log, md5=hashlib.md5(data).hexdigest())
+    assert out.getvalue() == data and st["n"] == 3, (st, log.getvalue())
+    assert "does not match" in log.getvalue() and "overlap match" in log.getvalue(), log.getvalue()
+    st["n"] = 0
+    with pytest.raises(SystemExit) as e:                    # a wrong MD5 fails the stream
+        ks.stream(url, io.BytesIO(), retries=5, log=io.StringIO(), md5="0" * 32)
+    assert e.value.code == 3
+    srv.shutdown()

@@ -3,6 +3,7 @@ import datetime
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import logging
@@ -243,26 +244,92 @@ class Layout:
         return os.path.join(d, f"{name}.log")
 
 
+def pipeline_names(cmd):
+    """Program names of the commands of the last pipeline of a shell command line (best effort: quotes,
+    $(...) and >(...) are skipped), e.g. 'a x | b -y | c' -> ['a', 'b', 'c']."""
+    parts, cur, q, depth, i = [], "", None, 0, 0
+    while i < len(cmd):
+        ch = cmd[i]
+        if q:
+            q = None if ch == q else q
+        elif ch in "'\"":
+            q = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif depth == 0 and cmd.startswith(("&&", "||"), i):
+            parts, cur, i = [], "", i + 2           # a new pipeline starts
+            continue
+        elif depth == 0 and ch in ";\n":
+            parts, cur = [], ""
+            i += 1
+            continue
+        elif depth == 0 and ch == "|":
+            parts.append(cur)
+            cur = ""
+            i += 1
+            continue
+        cur += ch
+        i += 1
+    parts.append(cur)
+    names = []
+    for p in parts:
+        w = [x for x in p.split() if "=" not in x.split("/")[0]] or ["?"]
+        prog = os.path.basename(w[0])
+        if prog.startswith("python") and len(w) > 2 and w[1] == "-m":
+            prog = w[2]
+        names.append(prog)
+    return names
+
+
+def _tail(path, n=15):
+    try:
+        with open(path, errors="replace") as fh:
+            return "".join(fh.readlines()[-n:])
+    except OSError:
+        return ""
+
+
 def run(cmd, log_path, logger=None, cwd=None, env=None, check=True):
-    """Runs a shell command (bash, pipefail), appending its output to log_path."""
+    """Runs a shell command (bash, pipefail), appending its output to log_path. On failure, the error names
+    the commands of the pipeline that failed (exit status of each) and shows the end of the log, and of the
+    side logs (log_path + '.<tool>', e.g. the minimap2 log) written by the command."""
     logger = logger or logging.getLogger("kontiguity")
     os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
     logger.info(f"$ {cmd}")
     t0 = time.time()
+    status = log_path + ".status"
+    # exit status of every command of the (last) pipeline, taken right after it, before anything else
+    wrapped = (f"{cmd}\nrc=$? st=\"${{PIPESTATUS[*]}}\"\n"
+               f"[ $rc = 0 ] || echo \"$st\" > {shlex.quote(status)}\nexit $rc")
     with open(log_path, "a") as log:
         log.write(f"\n# {datetime.datetime.now():%Y-%m-%d %H:%M:%S}  $ {cmd}\n")
         log.flush()
-        p = subprocess.run(["bash", "-o", "pipefail", "-c", cmd], stdout=log, stderr=subprocess.STDOUT,
+        p = subprocess.run(["bash", "-o", "pipefail", "-c", wrapped], stdout=log, stderr=subprocess.STDOUT,
                            cwd=cwd, env=env)
     if p.returncode != 0 and check:
-        tail = ""
-        try:
-            with open(log_path) as fh:
-                tail = "".join(fh.readlines()[-15:])
-        except OSError:
-            pass
-        raise StepError(f"command failed (exit {p.returncode}) after {time.time() - t0:.0f}s: {cmd}\n"
-                        f"--- last lines of {log_path} ---\n{tail}")
+        failed = ""
+        if os.path.isfile(status):
+            codes = open(status).read().split()
+            os.remove(status)
+            names = pipeline_names(cmd)
+            if len(codes) > 1:
+                if len(names) != len(codes):
+                    names = [f"command {i + 1}" for i in range(len(codes))]
+                bad = [f"{n} (exit {c}{', killed: out of memory?' if c in ('137', '9') else ''})"
+                       for n, c in zip(names, codes) if c != "0"]
+                failed = "failed in the pipeline: " + ", ".join(bad) + "\n"
+                if all(c in ("0", "141") for c in codes):   # 141: SIGPIPE, a reader stopped early
+                    failed = ""
+        side = ""
+        d, base = os.path.split(log_path)
+        for f in sorted(os.listdir(d or ".")):
+            fp = os.path.join(d, f)
+            if f.startswith(base + ".") and f != os.path.basename(status) and os.path.getmtime(fp) >= t0 - 1:
+                side += f"--- last lines of {fp} ---\n{_tail(fp, 10)}"
+        raise StepError(f"command failed (exit {p.returncode}) after {time.time() - t0:.0f}s: {cmd}\n{failed}"
+                        f"--- last lines of {log_path} ---\n{_tail(log_path)}{side}")
     return p.returncode
 
 

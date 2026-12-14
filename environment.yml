@@ -12,7 +12,7 @@ dependencies:
   - mawk                  # fast awk for the read streams (any awk works)
   - sra-tools>=3.0        # fastq-dump --stdout, only for runs that ENA does not serve
   # alignment, assembly
-  - minimap2>=2.24        # long reads, contig re-alignment
+  - minimap2>=2.24        # contig re-alignment (filter, describe)
   - samtools>=1.17
   - megahit
   - flye>=2.9
@@ -36,5 +36,5 @@ dependencies:
   - click
   - pip
   - pip:
-      - sralign>=0.2.1        # https://pypi.org/project/sralign/
+      - sralign>=0.2.4        # https://pypi.org/project/sralign/
       - kontiguity

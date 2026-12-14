@@ -2,9 +2,12 @@
 
 For every WGS run of the species:
   * Logan contigs exist  -> they are used directly (no read, no alignment, no assembly);
-  * otherwise            -> the run is streamed into the aligner (nothing written but the read bin):
-                              short reads (Illumina, 10x)  sralign, local mode   (reads.fastq_stream / ENA)
-                              PacBio HiFi / CLR, ONT       minimap2
+  * otherwise            -> the run is streamed into sralign, local mode (nothing written but the read bin):
+                              short reads (Illumina, 10x)  align.wgs_preset (sensitive-local)
+                              PacBio HiFi / CLR, ONT       align.long_read_preset (very-sensitive-local)
+                            sralign downloads a run in one part itself (ENA: resumes checked byte for byte
+                            and MD5, sralign >= 0.2.4; SRA only: fastq-dump); the parts of a split run go
+                            through kontiguity.stream (same checks) and an awk read selection
                             the reads that do not align ("read bin") are kept, pooled per technology over
                             every run and part, and assembled de novo:
                               short reads  -> MEGAHIT
@@ -25,7 +28,6 @@ from kontiguity import logan, reads
 from kontiguity.fasta import read_fasta, write_record, gc
 from kontiguity.utils.runner import run, require, StepError
 
-PRESET = {"hifi": "map-hifi", "clr": "map-pb", "ont": "map-ont"}
 FLYE_MODE = {"hifi": "--pacbio-hifi", "clr": "--pacbio-raw", "ont": "--nano-hq"}
 MIN_READS = {"short": 2000, "hifi": 20, "clr": 50, "ont": 50}
 
@@ -70,28 +72,22 @@ def _is_empty(path):
 
 # ------------------------------------------------------------------ indexes (step 'prepare')
 def wgs_index(lay, tech, cfg, logger):
-    """Index of the reference for one technology: sralign (short reads) or minimap2 (long reads)."""
-    log, T = lay.log("prepare"), cfg["threads"]
+    """sralign index of the reference (one for every technology: short and long reads)."""
+    log = lay.log("prepare")
     os.makedirs(lay.retrieve_work, exist_ok=True)
-    if tech == "short":
-        require("sralign")
-        idx = os.path.join(lay.retrieve_work, "ref.sri")
-        if not os.path.isfile(idx):
-            run(f"sralign index {lay.ref_fa} -o {idx}.part -q && mv {idx}.part {idx}", log, logger)
-        return idx
-    require("minimap2")
-    mmi = os.path.join(lay.retrieve_work, f"ref.{PRESET[tech]}.mmi")
-    if not os.path.isfile(mmi):
-        run(f"minimap2 -t {T} -x {PRESET[tech]} -d {mmi}.part {lay.ref_fa} && mv {mmi}.part {mmi}", log, logger)
-    return mmi
+    require("sralign")
+    idx = os.path.join(lay.retrieve_work, "ref.sri")
+    if not os.path.isfile(idx):
+        run(f"sralign index {lay.ref_fa} -o {idx}.part -q && mv {idx}.part {idx}", log, logger)
+    return idx
 
 
 def prepare_wgs(lay, cfg, logger):
     """Indexes for the technologies of the WGS runs to align (none when Logan covers every run)."""
     runs = [r for r in reads.runs_of(lay, "wgs") if reads.needs_alignment(r, cfg)]
     techs = sorted({reads.wgs_tech(r) for r in runs})
-    for t in techs:
-        wgs_index(lay, t, cfg, logger)
+    if techs:
+        wgs_index(lay, techs[0], cfg, logger)
     return techs
 
 
@@ -122,39 +118,63 @@ def align_wgs(lay, run_row, part, cfg, logger, force=False):
             json.dump(dict(logan=True, reads=0), open(done, "w"))
             logger.info(f"[align_wgs:{lay.unit}] {r['run']}: Logan contigs available, reads not aligned")
             return 0
-    require("samtools")
+    require("samtools", "sralign")
     a = reads.awk()
     sdir = os.path.join(lay.retrieve_work, "scripts")
+    idx = wgs_index(lay, tech, cfg, logger)
+    q = shlex.quote
+    metrics = os.path.join(lay.bins_dir, f"{tg}.sralign.json")
+    # a stream read through <(...) is outside the pipeline: pipefail does not see it fail (the aligner would
+    # just see the end of its input), so it records its failure here, checked after the command
+    failed = os.path.join(lay.bins_dir, f"{tg}.stream_failed")
+    if os.path.exists(failed):
+        os.remove(failed)
+
+    def sub_stream(cmd, name):
+        return f"<( {cmd} || echo \"{name} (exit $?)\" >> {q(failed)} )"
+
+    def sralign_source():
+        """One-part run: sralign reads it itself (local files, ENA download, or fastq-dump)."""
+        if r["source"] == "local":
+            src = [u for u in r["files"].split(":") if u]
+            return f"-1 {q(src[0])} -2 {q(src[1])}" if paired else f"-U {q(src[0])}"
+        lay = "paired" if paired else "single"
+        if r["source"] == "ena":
+            # sralign >= 0.2.4: a dropped connection is resumed with the bytes already received checked
+            # (256 kB overlap, whole file again if they differ), and ENA's MD5 is checked at the end
+            ena = cfg["urls"]["ena_filereport"].split("/filereport")[0]
+            return f"--sra {q(r['run'])} --source ena --ena-base {q(ena)} --layout {lay}"
+        return f"--sra {q(r['run'])} --source sra-tools --layout {lay}"     # not at ENA: fastq-dump --stdout
+
     if tech == "short":
-        require("sralign")
-        idx = wgs_index(lay, tech, cfg, logger)
-        q = shlex.quote
-        if n == 1 and r["source"] in ("ena", "local"):
-            src = [u for u in (r["urls"].split(";") if r["source"] == "ena" else r["files"].split(":")) if u]
-            stream, inputs = "", (f"-1 {q(src[0])} -2 {q(src[1])}" if paired else f"-U {q(src[0])}")
-        elif n == 1:   # not at ENA: sralign decodes the SRA object itself with fastq-dump --stdout
-            stream, inputs = "", f"--sra {q(r['run'])} --source sra-tools --layout {'paired' if paired else 'single'}"
+        if n == 1:
+            stream, inputs = "", sralign_source()
         elif paired:   # part of a paired run: an interleaved stream of its share of pairs
             awk_f = reads.write_awk(sdir, "pair_part.awk", reads.PAIR_PART_AWK)
-            stream = (f"paste <({reads.fastq_stream(r, 1, cfg)} | paste - - - -) "
-                      f"<({reads.fastq_stream(r, 2, cfg)} | paste - - - -) | {a} -v N={n} -v K={part} -f {awk_f} | ")
+            stream = (f"paste {sub_stream(reads.fastq_stream(r, 1, cfg) + ' | paste - - - -', 'mate 1 stream')} "
+                      f"{sub_stream(reads.fastq_stream(r, 2, cfg) + ' | paste - - - -', 'mate 2 stream')} "
+                      f"| {a} -v N={n} -v K={part} -f {awk_f} | ")
             inputs = "--interleaved -"
         else:
             awk_f = reads.write_awk(sdir, "part.awk", reads.PART_AWK)
             stream = f"{reads.fastq_stream(r, 1, cfg)} | {a} -v N={n} -v K={part} -f {awk_f} | "
             inputs = "-U -"
-        metrics = os.path.join(lay.bins_dir, f"{tg}.sralign.json")
         aligner = (f"{stream}sralign align -x {idx} {inputs} --{cfg['align']['wgs_preset']} -p {T} "
                    f"--gpu {cfg['align']['gpu']} -o - --metrics {metrics}")
         fq = (f"samtools fastq -f 12 -1 {out[0]} -2 {out[1]} -0 /dev/null -s /dev/null -" if paired
               else f"samtools fastq -f 4 - | gzip -1 > {out[0]}")
     else:
-        require("minimap2")
-        mmi = wgs_index(lay, tech, cfg, logger)
-        stream = reads.fastq_stream(r, 1, cfg)
-        if n > 1:
-            stream += f" | {a} -v N={n} -v K={part} -f {reads.write_awk(sdir, 'part.awk', reads.PART_AWK)}"
-        aligner = f"{stream} | minimap2 -t {T} -ax {PRESET[tech]} {mmi} - 2>> {log}.minimap2"
+        # long reads (HiFi, CLR, ONT): sralign in local mode too (on simulated HiFi, ONT 6 % and CLR 12 %
+        # error reads it keeps the same reads as minimap2 -ax map-hifi/map-ont/map-pb, about 2x slower)
+        if n == 1:
+            stream, inputs = "", sralign_source()
+        else:
+            stream = reads.fastq_stream(r, 1, cfg)
+            if n > 1:
+                stream += f" | {a} -v N={n} -v K={part} -f {reads.write_awk(sdir, 'part.awk', reads.PART_AWK)}"
+            stream, inputs = stream + " | ", "-U -"
+        aligner = (f"{stream}sralign align -x {idx} {inputs} --{cfg['align']['long_read_preset']} -p {T} "
+                   f"--gpu {cfg['align']['gpu']} -o - --metrics {metrics}")
         # long reads: unmapped reads AND reads with < max_aligned of their length aligned
         # (a read spanning a sequence absent from the reference is clipped, not unmapped)
         fq = (f"samtools view - | {a} -v F={cfg['align']['long_read_max_aligned']} " + r"""'BEGIN{OFS="\n"}
@@ -163,6 +183,14 @@ def align_wgs(lay, run_row, part, cfg, logger, force=False):
                if (keep) print "@"$1, $10, "+", $11 }' """ + f"| gzip -1 > {out[0]}")
     t0 = time.time()
     run(f"{aligner} | samtools view -u -F 0x900 - | tee >(samtools stats - > {stats}) | {fq}", log, logger)
+    time.sleep(0.5)                       # the <(...) streams may end just after the main pipeline
+    if os.path.exists(failed):
+        why = open(failed).read().strip().replace("\n", ", ")
+        os.remove(failed)
+        for f in out:
+            if os.path.exists(f):
+                os.remove(f)
+        raise StepError(f"{lay.unit}: {tg}: {why}: the read bin would be incomplete (see {log})")
     txt = _wait_stats(stats)
     nreads = 0
     m = os.path.join(lay.bins_dir, f"{tg}.sralign.json")

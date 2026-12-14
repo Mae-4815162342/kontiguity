@@ -8,7 +8,7 @@ For every (species, reference assembly) pair it:
 1. gathers candidate contigs, either from **Logan** (assemblies of the whole SRA) or, when Logan does not
    have the run, by assembling the WGS reads that do **not** align on the reference (the "read bin"); the
    reads are never downloaded: they are **streamed** from ENA into the aligner
-   ([sralign](https://github.com/Mae-4815162342/sralign) for short reads, minimap2 for long reads);
+   ([sralign](https://github.com/Mae-4815162342/sralign), short and long reads);
 2. re-aligns these contigs on the reference and keeps those that do not match it;
 3. builds a **new reference** (reference + kept contigs);
 4. maps the **Hi-C** reads on this new reference: streamed, cut at their ligation junction, aligned with
@@ -57,10 +57,10 @@ kontiguity --help
 
 | Program | Used by | For |
 |---|---|---|
-| [`sralign`](https://github.com/Mae-4815162342/sralign) ≥ 0.2.1 (`pip install sralign`) | align_wgs, index, align_hic | short reads (WGS read bin, Hi-C), streamed from ENA or local files |
+| [`sralign`](https://github.com/Mae-4815162342/sralign) ≥ 0.2.4 (`pip install sralign`) | align_wgs, index, align_hic | every read alignment (WGS read bin, short and long reads, Hi-C), streamed from ENA (resumes and MD5 checked) or local files |
 | `curl`, `mawk` (any `awk` works), `pigz` (optional) | align_wgs, align_hic | read streams: ENA fastq.gz over HTTPS, part selection, cut at the ligation junctions |
 | `fastq-dump` (sra-tools ≥ 3) | align_wgs, align_hic | only for runs that ENA does not serve (`fastq-dump --stdout`) |
-| `minimap2`, `samtools` | align_wgs, filter | long reads (HiFi, CLR, ONT), contig re-alignment, read bins |
+| `minimap2`, `samtools` | filter, describe, align_wgs | contig re-alignment, read bins |
 | `megahit` | assemble | short-read assembly |
 | `flye` ≥ 2.9 | assemble | long-read assembly (HiFi, CLR, ONT) |
 | `hicstuff` ≥ 3.2.5, `cooler` | align_hic, map | Hi-C pairs from the BAM files, .mcool |
@@ -742,7 +742,7 @@ Main defaults and why:
 |---|---|---|
 | short-read aligner | sralign (bowtie2 scores, presets and MAPQ; minimap2-style seeding), streaming | reads aligned while they are downloaded, nothing written; 2 × faster than minimap2 + fasterq-dump, 5 × faster than bowtie2 in its benchmark |
 | WGS read bin (short) | `--sensitive-local`, pairs with both mates unmapped | 10x barcodes and adapters are clipped instead of failing the read |
-| long-read aligner | minimap2 (`map-hifi`, `map-pb`, `map-ont`), streamed | |
+| long-read aligner | sralign too (`align.long_read_preset`: very-sensitive-local), streamed | on simulated HiFi, ONT (6 % errors) and CLR (12 %) reads: the same read bin as minimap2 `map-hifi` / `map-ont` / `map-pb`, about 2 × slower; one sralign index for every technology |
 | read bin (long reads) | unmapped **or < 50 % aligned** | a read spanning a sequence absent from the reference is clipped, not unmapped |
 | short-read assembler | MEGAHIT | fast, good on uneven coverage |
 | long-read assembler | Flye `--meta --min-overlap 1000` | uneven coverage of a read bin; reports circular contigs; Flye's automatic minimal overlap (≈ read N90) is too strict for read bins |
@@ -801,7 +801,7 @@ pytest                                     # unit tests: parsers, DToL table, Lo
 bash tests/run_e2e.sh test_results         # end-to-end on simulated data (~5 minutes, needs the conda env,
                                            # no network):
 #   short reads through the Snakemake workflow (sralign read bin, MEGAHIT, Hi-C cut + sralign + hicstuff),
-#   the same runs split into parts (identical pairs), HiFi (minimap2 stream, Flye, tandem circles), and a
+#   the same runs split into parts (identical pairs), HiFi (sralign, Flye, tandem circles), and a
 #   mock ENA / Logan / fastq-dump server (ENA reference, a Logan-covered run without alignment job, a WGS run
 #   in 2 streamed parts, Hi-C from ENA and from fastq-dump)
 python tests/real_classify.py out NAME file.mcool [NAME file.mcool ...]   # classify existing .mcool files
@@ -857,6 +857,22 @@ sequence with artificial, very sharp contact hotspots: it is **not expected** to
   test on a simulated random host), unused modules removed (`known`, `stb`, `scripts/describe`,
   `utils/displays`, `utils/functions`, `utils/imports`), unit tests on GitHub at every push
   (`tests.yml`), GitHub actions on Node.js 24;
+  a failed command names the commands of its pipeline that failed (exit status of each, "out of memory?"
+  for a killed one) and shows the end of its side logs; read streams
+  stop at once on HTTP 4xx (missing file) or non-gzip data instead of retrying for 25 minutes;
+  **resumed read streams checked**: after a dropped connection ENA can answer the Range request with other
+  bytes than the ones asked for, which corrupted the reads (minimap2 "failed to parse the FASTQ record",
+  samtools "query name too long"); every resumed answer now starts 256 kB before the position and must match
+  what was already written (otherwise the whole file is asked again and skipped to the position), the body
+  is read as sent (no transfer decoding), the file must keep its ETag and size, and the size and the ENA MD5
+  (`fastq_md5`, new `md5` column of `runs.tsv`, fetched by the job for older run tables) are checked at
+  the end;
+  **long reads aligned with sralign** (local mode, `align.long_read_preset`) instead of minimap2; ENA short-read
+  sralign >= 0.2.4 downloads the one-part runs itself (`--sra ACC --source ena`: resumes checked with a
+  256 kB overlap, ENA's MD5 checked; it used to stop with "corrupt deflate stream" on a bad resume), the
+  parts of split runs and the Hi-C reads go through kontiguity.stream (same checks);
+  a stream read through `<(...)` that fails now fails the job (pipefail does not see it: the read bin was
+  silently incomplete);
 
 * new commands `dtol`, `filter`, `run`, `status`; `classify` implemented; `pipeline` replaced by `run`
   (`--from/--to` instead of `--start/--stop`);
