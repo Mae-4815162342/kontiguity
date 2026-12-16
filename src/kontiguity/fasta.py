@@ -70,7 +70,9 @@ def parse_ena_header(header):
             if key in d:
                 stype = t
                 break
-    m = re.search(r"(chromosome|linkage group)\s*:?\s*([\w.-]+)", desc.split(",")[-1].strip(), re.I)
+    # ENA: '..., chromosome: 3'; NCBI: '... chromosome 3, whole genome shotgun sequence'
+    m = re.search(r"(chromosome|linkage group)\s*:?\s*([\w.-]+)", desc.split(",")[-1].strip(), re.I) or \
+        (re.search(r"(chromosome|linkage group)\s*:?\s*([\w.-]+)", desc, re.I) if stype == "chromosome" else None)
     if m:
         name = m.group(2)
     elif stype == "organelle":

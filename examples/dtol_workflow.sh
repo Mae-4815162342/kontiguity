@@ -15,8 +15,8 @@
 #
 # Jobs per unit (species x assembly): one per WGS run not covered by Logan (usually none: HiFi runs are in
 # Logan), one 'contigs', one per Hi-C run, one 'analyse'. At most MAX_JOBS are submitted at once.
-# The reads are streamed from ENA into the aligners: the compute nodes need access to the internet
-# (ENA over HTTPS, Logan on AWS S3); nothing is downloaded beforehand.
+# The reads are downloaded by the jobs (aria2c from ENA, into --tmp-dir, deleted once used): the compute
+# nodes need access to the internet (ENA over HTTPS, Logan on AWS S3).
 set -euo pipefail
 
 # ============================================================== TO EDIT

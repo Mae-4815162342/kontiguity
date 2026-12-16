@@ -1,6 +1,14 @@
 # No Git LFS: the tests need no large data (tests/data holds small plain files, the end-to-end test
 # simulates its reads). A file tracked by LFS whose object was never uploaded blocks every push (GH008).
 * text=auto
+# scripts always with Unix line endings, also in a Windows checkout (git core.autocrlf, WSL on /mnt/c):
+# with CRLF, bash stops at once with "set: pipefail\r: invalid option name"
+*.sh text eol=lf
+*.py text eol=lf
+*.awk text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+Snakefile text eol=lf
 *.gz binary
 *.zst binary
 *.png binary

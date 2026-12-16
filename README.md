@@ -7,12 +7,11 @@ For every (species, reference assembly) pair it:
 
 1. gathers candidate contigs, either from **Logan** (assemblies of the whole SRA) or, when Logan does not
    have the run, by assembling the WGS reads that do **not** align on the reference (the "read bin"); the
-   reads are never downloaded: they are **streamed** from ENA into the aligner
-   ([sralign](https://github.com/Mae-4815162342/sralign), short and long reads);
+   reads are downloaded once from ENA (**aria2c**, MD5 checked) and aligned with **minimap2**;
 2. re-aligns these contigs on the reference and keeps those that do not match it;
 3. builds a **new reference** (reference + kept contigs);
-4. maps the **Hi-C** reads on this new reference: streamed, cut at their ligation junction, aligned with
-   sralign, then hicstuff from the BAM files and cooler;
+4. maps the **Hi-C** reads on this new reference: downloaded, cut at their ligation junction, aligned with
+   minimap2, then hicstuff from the BAM files and cooler;
 5. **classifies** the contact profile of every contig with a model trained on the natural eukaryotic
    plasmids whose behaviour is known (2-micron of *S. cerevisiae*, its *Lachancea* relative, Ddp5 of
    *D. discoideum*: they hitchhike on silent chromosome regions, Girard et al. 2025);
@@ -49,18 +48,18 @@ Kontiguity drives external programs. The simplest is the provided conda environm
 ```bash
 git clone https://github.com/Mae-4815162342/kontiguity.git
 cd kontiguity
-conda env create -f environment.yml        # sralign (PyPI), minimap2, samtools, megahit, flye,
-conda activate kontiguity                  # hicstuff, cooler, snakemake + SLURM executor, curl, zstd...
+conda env create -f environment.yml        # aria2, sra-tools, minimap2, samtools, megahit, flye,
+conda activate kontiguity                  # hicstuff, cooler, snakemake + SLURM executor, zstd...
 pip install -e .                           # or: pip install kontiguity
 kontiguity --help
 ```
 
 | Program | Used by | For |
 |---|---|---|
-| [`sralign`](https://github.com/Mae-4815162342/sralign) ≥ 0.2.4 (`pip install sralign`) | align_wgs, index, align_hic | every read alignment (WGS read bin, short and long reads, Hi-C), streamed from ENA (resumes and MD5 checked) or local files |
-| `curl`, `mawk` (any `awk` works), `pigz` (optional) | align_wgs, align_hic | read streams: ENA fastq.gz over HTTPS, part selection, cut at the ligation junctions |
-| `fastq-dump` (sra-tools ≥ 3) | align_wgs, align_hic | only for runs that ENA does not serve (`fastq-dump --stdout`) |
-| `minimap2`, `samtools` | filter, describe, align_wgs | contig re-alignment, read bins |
+| `aria2c` (aria2) | align_wgs, align_hic | downloads of the ENA fastq.gz (several connections, resumed, MD5 checked) |
+| `fasterq-dump` (sra-tools ≥ 3) | align_wgs, align_hic | only for runs that ENA does not serve |
+| `minimap2`, `samtools` | align_wgs, index, align_hic, filter, describe | every alignment (`-x sr` short reads and Hi-C, `map-hifi` / `map-pb` / `map-ont` long reads, contigs), read bins |
+| `mawk` (any `awk` works), `pigz` (optional) | align_wgs, align_hic | part selection, cut at the ligation junctions |
 | `megahit` | assemble | short-read assembly |
 | `flye` ≥ 2.9 | assemble | long-read assembly (HiFi, CLR, ONT) |
 | `hicstuff` ≥ 3.2.5, `cooler` | align_hic, map | Hi-C pairs from the BAM files, .mcool |
@@ -75,7 +74,9 @@ A step only checks the programs it needs, and fails with a clear message if one 
 
 ```bash
 # 1. Darwin Tree of Life on a SLURM cluster: sample table, workflow, then Snakemake submits the jobs
-kontiguity dtol -o dtol.tsv --primary-only
+kontiguity species --database dtol -o dtol.tsv --primary-only      # = kontiguity dtol
+#    or any clade from ENA / SRA, e.g. the 20 best-documented amoebae:
+#    kontiguity species --database ena --clade Amoebozoa --max-species 20 -o amoebae.tsv
 kontiguity workflow -o results --table dtol.tsv --tmp-dir '$SCRATCH/kontiguity' --no-tmp \
     --slurm-partition common --max-jobs 20
 snakemake -s results/workflow/Snakefile --configfile results/workflow/config.yaml \
@@ -198,7 +199,8 @@ kontiguity run -o out -n "My species" -r genome.fa --hic h_R1.fq.gz:h_R2.fq.gz -
 
 | Command | Does |
 |---|---|
-| `kontiguity dtol` | queries the DToL portal and writes the sample table |
+| `kontiguity species` | writes a sample table of species with an assembly, a Hi-C run and a WGS run: from the DToL portal or from ENA / SRA (`--database dtol|ena`), for a clade (`--clade`), at most N species (`--max-species`) |
+| `kontiguity dtol` | the same from the DToL portal (= `species --database dtol`) |
 | `kontiguity run` | every job of every unit, one after the other, on this machine (`--from`, `--to`: range of steps) |
 | `kontiguity workflow` | resolves the runs, lists the jobs and writes the Snakemake workflow + SLURM profile (`<outdir>/workflow/`) |
 | `kontiguity plan` | resolves the runs (`runs.tsv`: ENA, Logan, parts) and lists the jobs (`jobs.tsv`) for any job manager |
@@ -249,8 +251,34 @@ describe  --known FASTA  --describe-contigs [candidates|strong|all]  --describe-
           --describe-binnings 10000,...  --formats png,pdf  --no-describe-plots
 workflow  --max-jobs N (20)  --res job=threads,memGB,hours  --slurm-partition  --slurm-account
           --slurm-qos  --slurm-extra "..."  --setup "module load ..."
-dtol      -o TABLE  --species REGEX  --ref-policy [all|latest|annotated]  --primary-only
-          --wgs-tech hifi,short,...  --max-records N  --save-json F  --from-json F
+species   -o TABLE  --database [dtol|ena|sra|insdc]  --clade NAME|TAXID  --max-species N  --max-runs N
+          --species REGEX  --ref-policy [best|latest|all|annotated]  --primary-only  --wgs-tech hifi,short,...
+dtol      -o TABLE  --clade NAME|TAXID  --max-species N  --species REGEX  --ref-policy [all|latest|annotated]
+          --primary-only  --wgs-tech hifi,short,...  --max-records N  --save-json F  --from-json F
+```
+
+**Choosing the species: `kontiguity species`.** Three options choose them:
+
+* `--database`: `dtol` (the Darwin Tree of Life portal, the default) or `ena` (`sra`, `insdc` are the same):
+  every public run and assembly of the INSDC archives — ENA mirrors the NCBI SRA and DDBJ, so this is the
+  SRA too — for the clades that the DToL does not sample (amoebae, yeasts...);
+* `--clade`: a name (`Amoebozoa`, `Saccharomycotina`, `Dictyostelium`...) or an NCBI taxonomy id; resolved
+  with the ENA taxonomy (required with `ena`; with `dtol`, the portal species are kept by their lineage);
+* `--max-species N`: at most N species (0: all, e.g. to explore a whole clade).
+
+With `--database ena`, kontiguity lists every Hi-C run and every assembly of the clade, groups strains and
+subspecies under their species (first two words of the name), and takes the species having both in this
+order: an assembly at the chromosome level (or complete) first, then the most Hi-C data; it then looks for
+their WGS (or WGA) runs, until N species have the three. A model species has thousands of runs and
+assemblies, so per species it keeps at most `--max-runs` (4) Hi-C runs and as many WGS runs — the largest,
+WGS runs of the same samples or studies as the Hi-C runs first — and one assembly (`--ref-policy best`: the
+highest assembly level, then the oldest accession, usually the community reference; `latest`: the newest;
+`all`). The table has the columns of the DToL table and is used the same way (`--table`).
+
+```bash
+kontiguity species --database ena --clade Amoebozoa --max-species 10 -o amoebae.tsv
+kontiguity species --database ena --clade Saccharomycotina --max-species 30 --max-runs 2 -o yeasts.tsv
+kontiguity species --database dtol --clade Lepidoptera --max-species 50 -o moths.tsv
 ```
 
 `kontiguity dtol` keeps the species having at least one assembly, one Hi-C run and one WGS run, and writes
@@ -320,7 +348,7 @@ there too.
 
 **Re-running after finalize**: `classify` and `describe` rebuild what they need from the kept files (the
 `.mcool`, the reference and the contigs), so `kontiguity classify -o results --force` works on a finalized
-species; earlier steps stream their reads again. The species is finalized again at the end.
+species; earlier steps download their reads again. The species is finalized again at the end.
 
 **Output trees of kontiguity < 0.4** (results in `<Species>/<REF>/`, markers in `.status/`) are still read.
 Convert them, and delete their intermediate files, with:
@@ -557,7 +585,7 @@ public SRA runs. For each WGS run with an SRA/ENA accession, `plan` (or `run`) c
   sequence, and the cycles closed by several contigs). Plasmids with inverted repeats such as the
   2-micron are usually split into several Logan contigs whose links close a cycle: no single contig is
   then reported circular.
-* **contigs absent** → the reads are streamed into the aligner and their read bin is assembled.
+* **contigs absent** → the reads are downloaded, aligned, and their read bin is assembled.
 
 `--no-logan` disables Logan (always assemble the reads); `--logan-keep-reads` uses both Logan contigs and the
 reads; `--logan-url` changes the address (mirror).
@@ -578,8 +606,8 @@ unit (species × assembly) is grouped in two jobs, before and after the Hi-C ali
 | job | one per | steps | default resources |
 |---|---|---|---|
 | `align-wgs` | WGS run (part) **not covered by Logan** — usually none for DToL (HiFi runs are in Logan) | prepare, align_wgs | 16 threads, 32 GB, 24 h |
-| `contigs` | unit | prepare (reference, sralign index), assemble (Logan contigs + read bins → MEGAHIT / Flye, tandem circles), filter, index (sralign index + restriction fragments of the new reference) | 16 threads, 64 GB, 24 h |
-| `align-hic` | Hi-C run (part) | align_hic: stream → cut at the ligation junction → sralign (mates separately) → hicstuff `bam2pairs` + fragments → sorted pairs | 16 threads, 32 GB, 24 h |
+| `contigs` | unit | prepare (reference, minimap2 index), assemble (Logan contigs + read bins → MEGAHIT / Flye, tandem circles), filter, index (minimap2 index + restriction fragments of the new reference) | 16 threads, 64 GB, 24 h |
+| `align-hic` | Hi-C run (part) | align_hic: download → cut at the ligation junction → minimap2 `-x sr` (mates separately) → hicstuff `bam2pairs` + fragments → sorted pairs | 16 threads, 32 GB, 24 h |
 | `analyse` | unit | map (pairs of every run merged, PCR duplicates, cooler `.mcool`), classify, describe, finalize | 8 threads, 64 GB, 24 h |
 
 A DToL species with one assembly, HiFi WGS (in Logan) and two Hi-C runs is **4 jobs** (`contigs`, 2 ×
@@ -588,27 +616,30 @@ A DToL species with one assembly, HiFi WGS (in Logan) and two Hi-C runs is **4 j
 `kontiguity_config.yaml` and never rewrites them; every step (and every run part) leaves a marker, so a job
 started again resumes where it stopped.
 
-**Reads are streamed, never downloaded.** ENA serves the fastq.gz of nearly every public SRA run over HTTPS:
-`python -m kontiguity.stream URL | gzip -dc` (or sralign itself, which reads the URLs) feeds the aligner
-directly — both reconnect after a dropped connection and resume from the byte where they stopped (HTTP Range), and only the read bin
-(WGS) or the BAM of the reads with MAPQ ≥ 10 and their pairs (Hi-C) touch the disk. Runs that ENA does not
-serve are decoded by `fastq-dump --stdout`. The **compute nodes need outbound HTTPS** (ENA, and AWS S3 for
-Logan).
+**Reads are downloaded once.** ENA serves the fastq.gz of nearly every public SRA run: `aria2c` downloads them
+(8 connections, `--download-connections`), resumes after a dropped connection and checks ENA's MD5 at the end.
+When a server answers a resumed request with other bytes than the ones asked for (seen at ENA: "Invalid range
+header" or a checksum error), the partial file is deleted and downloaded again on one connection; up to 5
+attempts. Runs that ENA does not serve are fetched with `fasterq-dump`. A run is downloaded to
+`<tmp>/<species>/downloads/<run>/` by the first job that needs it (the other parts of the run, and the other
+references of the species, wait for it and read the same files), and deleted once every reference of the
+species has assembled its read bins (WGS) or merged its Hi-C pairs (Hi-C) (`--keep-downloads` keeps them).
+The **compute nodes need outbound HTTPS** (ENA, and AWS S3 for Logan), and the temporary space must hold the
+largest run (a 133 Gb Hi-C run is ≈ 45 GB of fastq.gz).
 
 **Parts.** `plan` reads the number of bases of every run from ENA (the file size for local files). A run
-larger than `--max-gb-per-job` (200 Gb) is aligned in `ceil(bases / 200 Gb)` jobs: part k streams the whole
+larger than `--max-gb-per-job` (200 Gb) is aligned in `ceil(bases / 200 Gb)` jobs: part k reads the downloaded
 run and keeps reads i with i mod n = k (both mates alike), so no file is split on disk; the pairs of the
 parts are merged by `analyse` exactly as those of separate runs (identical pairs and PCR duplicates as one
 job: checked by `tests/run_e2e.sh`).
 
-**Time budget (24 h per job).** Measured throughput of sralign (2-core VM, yeast genome): 16,500 reads/s per
-thread for Hi-C reads cut at their junction (end-to-end), 3,900 for uncut reads in local mode;
-hicstuff `bam2pairs` 166,000 pairs/s and fragment attribution 117,000 pairs/s (single thread). A 200 Gb
-Hi-C part (≈ 670 M read pairs of 2 × 150 bp) therefore needs, with 16 threads, about 1.5–3 h of alignment
-(the lower bound for a small genome; large repetitive genomes are slower) plus ≈ 2.5 h of hicstuff and
-sorting, i.e. well under 24 h; ENA streams at 50–200 MB/s on most clusters (≈ 1 h for 200 Gb). Lower
-`--max-gb-per-job` if your genomes are large and your cores slow; raise `--res align-hic=32,48,24` for
-more threads.
+**Time budget (24 h per job).** Measured throughput of minimap2 `-x sr` (2-core VM, yeast genome): about
+75,000 Hi-C reads/s per thread (large repetitive genomes are several times slower); hicstuff `bam2pairs`
+166,000 pairs/s and fragment attribution 117,000 pairs/s (single thread). A 200 Gb Hi-C part (≈ 670 M read
+pairs of 2 × 150 bp) therefore needs, with 16 threads, well under 2 h of alignment on a small genome plus
+≈ 2.5 h of hicstuff and sorting; aria2c downloads at 50–200 MB/s on most clusters (≈ 0.5 h for 200 Gb of
+reads). Lower `--max-gb-per-job` if your genomes are large and your cores slow; raise
+`--res align-hic=32,48,24` for more threads.
 
 ### Snakemake on SLURM
 
@@ -652,30 +683,30 @@ as third argument. `EXECUTOR=local` runs a batch on this machine.
 
 hicstuff's iterative and cutsite modes are replaced by a cut of every read at its **first ligation
 junction** (the filled-in, blunt-ligated restriction ends: `GATCGATC` for DpnII; `GATCGATC`, `GATCANTC`,
-`GANTGATC`, `GANTANTC` for Arima DpnII + HinfI), in the read stream (one awk pass, ~400,000 reads/s): the 5'
-part, the read's own restriction fragment, is kept with the junction half-site (≥ 20 bp). The mates are
-aligned separately (single-end, as hicstuff does) end to end with sralign (`--very-sensitive`), and only
-the reads with MAPQ ≥ 10 are kept. Reads are renamed `<run>.<i>` (12 digits), so the two BAM files are in the
-same name order and hicstuff (3.2.5 and 4.x alike) pairs them without sorting. Protocols without junction
-motif (Omni-C / `dnase`, Micro-C / `mnase`) are aligned in local mode instead (`--very-sensitive-local`),
-with hicstuff fragments of fixed size.
+`GANTGATC`, `GANTANTC` for Arima DpnII + HinfI), as the reads are read (one awk pass, ~400,000 reads/s): the
+5' part, the read's own restriction fragment, is kept with the junction half-site (≥ 20 bp). The mates are
+aligned separately (single-end, as hicstuff does) with minimap2 `-x sr`, and only the reads with MAPQ ≥ 10 are
+kept. Reads are renamed `<run>.<i>` (12 digits) and minimap2 writes them in the order it reads them, so the
+two BAM files are in the same name order and hicstuff (3.2.5 and 4.x alike) pairs them without sorting.
+Protocols without junction motif (Omni-C / `dnase`, Micro-C / `mnase`) are aligned uncut, with hicstuff
+fragments of fixed size.
 
 Simulated DpnII Hi-C (400,000 pairs on the yeast genome, 36 % of the reads crossing a junction, true
 positions known), share of all pairs giving the **right contact**, and wrong contacts among the pairs kept:
 
 | alignment | MAPQ ≥ 30 | MAPQ ≥ 10 | MAPQ ≥ 5 | wrong (MAPQ ≥ 10) | speed (reads/s/thread) |
 |---|---|---|---|---|---|
-| uncut, local (`--very-sensitive-local`) | 45.2 % | 49.0 % | 52.0 % | 0.03 % | 3,900 |
-| **cut at the junction, end to end (default)** | 73.7 % | **75.3 %** | 76.1 % | **0.00 %** | **16,500** |
-| cut at the junction, local | 73.0 % | 75.1 % | 76.6 % | 0.00 % | 5,400 |
+| **minimap2 `-x sr`, cut at the junction (default)** | 65.8 % | **71.3 %** | 72.5 % | **0.01 %** | **≈ 30,000** |
+| minimap2 `-x sr`, uncut | 63.5 % | 63.9 % | 63.9 % | 0.04 % | ≈ 25,000 |
+| sralign end to end, cut (kontiguity 0.6) | 73.7 % | 75.3 % | 76.1 % | 0.00 % | 16,500 |
+| sralign local, uncut (kontiguity 0.6) | 45.2 % | 49.0 % | 52.0 % | 0.03 % | 3,900 |
 
 Without the cut, a read whose own part is short is placed on its partner fragment, and the contact becomes a
-self contact (23 % of the pairs). Lowering the MAPQ threshold from 30 to 10 keeps 2 % more contacts
-without any wrong one; below 5, multi-mapped reads come in (4.5 % wrong contacts at MAPQ ≥ 1).
+self contact (31 % of the pairs with minimap2). Below MAPQ 5, multi-mapped reads come in.
 
 ### Disk space: `--tmp-dir` and `--no-tmp`
 
-Reads never touch the disk; what does: Logan contigs (a few hundred MB to a few GB per run), the read bins
+What touches the disk: the downloaded reads of a run (until every reference of the species is past them), Logan contigs (a few hundred MB to a few GB per run), the read bins
 and assemblies, the BAM files of one Hi-C run part (reads with MAPQ ≥ 10, deleted once its pairs are written)
 and the pairs (≈ 30 bytes per pair, until `map`), and the `.mcool`.
 
@@ -698,7 +729,7 @@ kontiguity workflow --table dtol.tsv -o results --tmp-dir '$SCRATCH/kontiguity' 
   node** (a shared scratch / work space): consecutive jobs of a unit run on different nodes.
 * Both options are saved in `kontiguity_config.yaml`. Do not change `--tmp-dir` in the middle of a run.
 * Re-running a step after its inputs were deleted: `kontiguity run --from align_hic --force …` (or the jobs
-  with `--force`) streams the reads again.
+  with `--force`) downloads the reads again.
 
 ---
 
@@ -740,9 +771,10 @@ Main defaults and why:
 
 | Parameter | Default | Reason |
 |---|---|---|
-| short-read aligner | sralign (bowtie2 scores, presets and MAPQ; minimap2-style seeding), streaming | reads aligned while they are downloaded, nothing written; 2 × faster than minimap2 + fasterq-dump, 5 × faster than bowtie2 in its benchmark |
-| WGS read bin (short) | `--sensitive-local`, pairs with both mates unmapped | 10x barcodes and adapters are clipped instead of failing the read |
-| long-read aligner | sralign too (`align.long_read_preset`: very-sensitive-local), streamed | on simulated HiFi, ONT (6 % errors) and CLR (12 %) reads: the same read bin as minimap2 `map-hifi` / `map-ont` / `map-pb`, about 2 × slower; one sralign index for every technology |
+| read downloads | aria2c (8 connections, resumed, ENA MD5), fasterq-dump for runs ENA does not serve | once per run, shared by its parts and by the references of the species |
+| short-read aligner | minimap2 `-x sr` | fast; soft clipping keeps 10x barcodes and adapters from failing the read |
+| WGS read bin (short) | pairs with both mates unmapped | |
+| long-read aligner | minimap2 `map-hifi` / `map-pb` / `map-ont` | |
 | read bin (long reads) | unmapped **or < 50 % aligned** | a read spanning a sequence absent from the reference is clipped, not unmapped |
 | short-read assembler | MEGAHIT | fast, good on uneven coverage |
 | long-read assembler | Flye `--meta --min-overlap 1000` | uneven coverage of a read bin; reports circular contigs; Flye's automatic minimal overlap (≈ read N90) is too strict for read bins |
@@ -751,7 +783,7 @@ Main defaults and why:
 | new contig | < 50 % aligned at ≥ 90 % identity (minimap2 `asm20`) | keeps divergent / chimeric contigs, removes genome copies |
 | redundancy | contained ≥ 95 % at ≥ 95 % identity | Logan runs of one species overlap |
 | run parts | runs > 200 Gb (`--max-gb-per-job`) | every job well under 24 h |
-| Hi-C mapping | reads cut at the first ligation junction, sralign end to end, mates separately, MAPQ ≥ 10, hicstuff from the BAM files, PCR duplicates removed (after merging the runs), **no** event filter | see "Hi-C alignment"; `--filter` removes the short-range pairs, i.e. all intra-contig contacts of small contigs (used for QC) |
+| Hi-C mapping | reads cut at the first ligation junction, minimap2 `-x sr`, mates separately, MAPQ ≥ 10, hicstuff from the BAM files, PCR duplicates removed (after merging the runs), **no** event filter | see "Hi-C alignment"; `--filter` removes the short-range pairs, i.e. all intra-contig contacts of small contigs (used for QC) |
 | enzymes | from the protocol: Arima → `DpnII,HinfI`, Omni-C/Dovetail → `dnase`, Phase → `DpnII` | DToL Hi-C is mostly Arima v2 |
 | profile resolution | 5 kb | resolution of the training data |
 | min trans contacts | 5000 | below, profiles are indistinguishable from Poisson noise |
@@ -795,15 +827,17 @@ the same JSON structure can be given with `--model`.
 
 ```bash
 pip install -e ".[test]"
-pytest                                     # unit tests: parsers, DToL table, Logan headers, model, palindromes,
-                                           # circularity, read streams (part selection, renaming, ligation
-                                           # junctions), job list, resumable stream (seconds; no network, no data)
+pytest                                     # unit tests: parsers, DToL / ENA species tables (fake ENA), Logan
+                                           # headers, model, palindromes, circularity, read selection (parts,
+                                           # renaming, ligation junctions), job list, aria2c downloads against
+                                           # a local server cutting / corrupting resumes (seconds; no network)
 bash tests/run_e2e.sh test_results         # end-to-end on simulated data (~5 minutes, needs the conda env,
                                            # no network):
-#   short reads through the Snakemake workflow (sralign read bin, MEGAHIT, Hi-C cut + sralign + hicstuff),
-#   the same runs split into parts (identical pairs), HiFi (sralign, Flye, tandem circles), and a
-#   mock ENA / Logan / fastq-dump server (ENA reference, a Logan-covered run without alignment job, a WGS run
-#   in 2 streamed parts, Hi-C from ENA and from fastq-dump)
+#   short reads through the Snakemake workflow (minimap2 read bin, MEGAHIT, Hi-C cut + minimap2 + hicstuff),
+#   the same runs split into parts (identical pairs), HiFi (minimap2, Flye, tandem circles), and a
+#   mock ENA / Logan / fasterq-dump server (ENA reference, a Logan-covered run without alignment job, a WGS
+#   run downloaded once with aria2c for its 2 parts, HiFi and Hi-C from ENA, Hi-C from fasterq-dump, MD5s,
+#   downloads deleted after assemble / map)
 python tests/real_classify.py out NAME file.mcool [NAME file.mcool ...]   # classify existing .mcool files
 ```
 
@@ -814,7 +848,7 @@ S. cerevisiae I, II, III, VI and the mitochondrion). To simulate from the real y
 push and pull request (`.github/workflows/tests.yml`, Python 3.10 to 3.12, with `pyflakes`).
 
 Releasing on PyPI (`.github/workflows/release.yml`): set the version in `pyproject.toml` and
-`src/kontiguity/__init__.py`, commit, then `git tag v0.6.1 && git push origin v0.6.1`. The workflow runs the
+`src/kontiguity/__init__.py`, commit, then `git tag v0.7.0 && git push origin v0.7.0`. The workflow runs the
 unit tests (`tests.yml`), checks that the tag matches the package version, builds the sdist and the
 wheel (`twine check`, the wheel is installed and run), uploads them to PyPI by trusted publishing and creates
 the GitHub release. A manual run (Actions tab) builds and uploads to TestPyPI (or PyPI). One-time setup: add
@@ -847,37 +881,29 @@ sequence with artificial, very sharp contact hotspots: it is **not expected** to
   one step (no contig chunks); new steps `prepare`, `align_wgs`, `assemble`, `index`, `align_hic`; describe
   figure: Hi-C read pairs sequenced and share of the pairs of the contig, mitochondrion copies next to the
   contig copies; summary figures (signal variance, contacts / coverages) as boxplots with every point on top instead of violins;
-  `examples/dtol_batch.sh` (species N to N+COUNT-1 of the DToL table); resumable read streams
-  (`kontiguity.stream`: ENA drops connections that a slow consumer leaves idle; curl ended the run);
-  sralign from PyPI (>= 0.2.1); GitHub workflow releasing on PyPI; old build files (dist/) removed from the
-  repository; assemblies
-  without chromosomes (scaffold level): the sequences >= host-min-len are the host in describe too; `workflow` / `plan` on part of the
-  species keep the jobs of the other species in `jobs.tsv`;
-  repository cleanup: no Git LFS, no large test data (unit tests on small files in `tests/data`, end-to-end
-  test on a simulated random host), unused modules removed (`known`, `stb`, `scripts/describe`,
-  `utils/displays`, `utils/functions`, `utils/imports`), unit tests on GitHub at every push
-  (`tests.yml`), GitHub actions on Node.js 24;
-  a failed command names the commands of its pipeline that failed (exit status of each, "out of memory?"
-  for a killed one) and shows the end of its side logs; read streams
-  stop at once on HTTP 4xx (missing file) or non-gzip data instead of retrying for 25 minutes;
-  **resumed read streams checked**: after a dropped connection ENA can answer the Range request with other
-  bytes than the ones asked for, which corrupted the reads (minimap2 "failed to parse the FASTQ record",
-  samtools "query name too long"); every resumed answer now starts 256 kB before the position and must match
-  what was already written (otherwise the whole file is asked again and skipped to the position), the body
-  is read as sent (no transfer decoding), the file must keep its ETag and size, and the size and the ENA MD5
-  (`fastq_md5`, new `md5` column of `runs.tsv`, fetched by the job for older run tables) are checked at
-  the end;
-  **long reads aligned with sralign** (local mode, `align.long_read_preset`) instead of minimap2; ENA short-read
-  sralign >= 0.2.4 downloads the one-part runs itself (`--sra ACC --source ena`: resumes checked with a
-  256 kB overlap, ENA's MD5 checked; it used to stop with "corrupt deflate stream" on a bad resume), the
-  parts of split runs and the Hi-C reads go through kontiguity.stream (same checks);
-  assembly downloads checked (`gzip -t`): the ENA FASTA is made on the fly without Content-Length, so a
-  connection closed early looked complete to wget ("Compressed file ended before the end-of-stream
-  marker"); it is downloaded again, up to `reference.download_attempts` (5) times; `kontiguity dtol`
-  searches ENA by pages of 5,000 records (a species with tens of thousands of runs, e.g. Arabidopsis
-  thaliana or Rattus norvegicus, got an answer cut by the server and was left out) and retries cut answers;
-  a stream read through `<(...)` that fails now fails the job (pipefail does not see it: the read bin was
-  silently incomplete);
+  `examples/dtol_batch.sh` (species N to N+COUNT-1 of the DToL table); GitHub workflow releasing on PyPI;
+  assemblies without chromosomes (scaffold level): the sequences >= host-min-len are the host in describe
+  too; `workflow` / `plan` on part of the species keep the jobs of the other species in `jobs.tsv`.
+
+* 0.7.0: **reads downloaded and aligned with minimap2** instead of streamed into sralign: every run is
+  downloaded once (`download.py`: aria2c, 8 connections, resumed, ENA's MD5 checked; a server answering a
+  resumed request with other bytes than the ones asked for, as ENA did, is caught — "Invalid range header" /
+  checksum error — and the file downloaded again on one connection; fasterq-dump for runs ENA does not
+  serve), shared by the parts of the run and the references of the species, deleted once they are past it
+  (`--keep-downloads`); minimap2 `-x sr` (WGS read bin, Hi-C), `map-hifi` / `map-pb` / `map-ont` (long
+  reads); `kontiguity.stream` and the sralign options (`--hic-preset`, `--wgs-preset`, `--gpu`) removed
+  (dropped from saved configurations); **`kontiguity species`**: sample table from the DToL portal or from
+  ENA / SRA (`--database dtol|ena`), for a clade (`--clade` name or taxonomy id) and at most N species
+  (`--max-species`), with at most `--max-runs` runs per kind and one assembly per species from ENA
+  (`kontiguity dtol` takes `--clade` and `--max-species` too); a failed command names the commands of its
+  pipeline that failed (exit status of each, "out of memory?" for a killed one) and shows the end of its
+  side logs; assembly downloads checked (`gzip -t`: the ENA FASTA is made on the fly without
+  Content-Length, so a connection closed early looked complete to wget) and done again, up to
+  `reference.download_attempts` (5) times; an assembly that ENA does not serve (submitted to NCBI and not yet synchronised; ENA answers
+  with an error) is downloaded from the NCBI FTP site; the ENA searches of `kontiguity dtol` ask for the WGS, WGA and
+  Hi-C runs only, ask a cut answer again, then strategy by strategy (Arabidopsis thaliana and Rattus
+  norvegicus were left out); repository cleanup: no Git LFS, no large test data, unused modules removed,
+  unit tests on GitHub at every push (`tests.yml`), GitHub actions on Node.js 24.
 
 * new commands `dtol`, `filter`, `run`, `status`; `classify` implemented; `pipeline` replaced by `run`
   (`--from/--to` instead of `--start/--stop`);

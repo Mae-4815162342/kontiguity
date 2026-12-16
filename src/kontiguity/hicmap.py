@@ -1,10 +1,10 @@
 """Hi-C contact map on the new reference: steps 'index' (job contigs), 'align_hic' (one job per Hi-C run
 part) and 'map' (job analyse).
 
-* index      sralign index of contigs/genome.fa (reference + recovered contigs), restriction fragments
+* index      minimap2 index (-x sr) of contigs/genome.fa (reference + recovered contigs), restriction fragments
              and contig table of hicstuff;
-* align_hic  the two mates of a run are streamed (never written) and aligned separately (single-end, as
-             hicstuff does), each read being first cut at its first ligation junction (the 5' part, its own
+* align_hic  the run is downloaded once (download.py); its two mates are aligned separately with minimap2
+             -x sr (single-end, as hicstuff does), each read being first cut at its first ligation junction (the 5' part, its own
              restriction fragment, is kept: the role of hicstuff's iterative / cutsite modes, at the cost of
              one awk pass). Reads are renamed <run>.<i> (12 digits: sorted by name), so the two BAM files (MAPQ >=
              align.min_mapq only) are in the same name order and hicstuff reads them as they are:
@@ -21,7 +21,7 @@ import os
 import shutil
 import time
 
-from kontiguity import reads
+from kontiguity import download, reads
 from kontiguity.utils.runner import run, require, StepError
 
 SORT_KEYS = "-k2,2V -k3,3n -k4,4V -k5,5n"     # hicstuff.io.sort_pairs keys (chr1, pos1, chr2, pos2)
@@ -44,7 +44,7 @@ def _hicstuff_enzyme(enz):
 
 def _paths(lay):
     w = lay.hic_work
-    return dict(index_dir=os.path.join(w, "index"), sri=os.path.join(w, "index", "genome.sri"),
+    return dict(index_dir=os.path.join(w, "index"), mmi=os.path.join(w, "index", "genome.sr.mmi"),
                 frags=os.path.join(w, "fragments_list.txt"), contigs=os.path.join(w, "info_contigs.txt"),
                 stamp=os.path.join(w, "index", "genome.stamp"), tmp=os.path.join(w, "tmp"))
 
@@ -62,20 +62,20 @@ def _hicstuff_log(path):
 
 # ------------------------------------------------------------------ index (job contigs)
 def hic_index(lay, cfg, logger):
-    require("sralign")
-    log = lay.log("index")
+    require("minimap2")
+    log, T = lay.log("index"), cfg["threads"]
     if not os.path.isfile(lay.genome_fa):
         raise StepError(f"{lay.genome_fa} missing: the 'filter' step is not done")
     p = _paths(lay)
     os.makedirs(p["index_dir"], exist_ok=True)
     st = os.stat(lay.genome_fa)
     enz = _enzyme(lay, cfg)
-    stamp = f"{st.st_size}:{int(st.st_mtime)}:sralign:{enz}"
-    if os.path.isfile(p["stamp"]) and open(p["stamp"]).read() == stamp and os.path.isfile(p["sri"]) \
+    stamp = f"{st.st_size}:{int(st.st_mtime)}:minimap2-sr:{enz}"
+    if os.path.isfile(p["stamp"]) and open(p["stamp"]).read() == stamp and os.path.isfile(p["mmi"]) \
             and os.path.isfile(p["frags"]):
         logger.info(f"[index:{lay.unit}] index and fragments already prepared")
         return 0
-    run(f"sralign index {lay.genome_fa} -o {p['sri']}.part -q && mv {p['sri']}.part {p['sri']}", log, logger)
+    run(f"minimap2 -t {T} -x sr -d {p['mmi']}.part {lay.genome_fa} && mv {p['mmi']}.part {p['mmi']}", log, logger)
     import hicstuff.digest as hcd
     _hicstuff_log(log)
     hcd.write_frag_info(lay.genome_fa, _hicstuff_enzyme(enz), min_size=0, circular=False,
@@ -83,20 +83,25 @@ def hic_index(lay, cfg, logger):
     with open(p["stamp"], "w") as fh:
         fh.write(stamp)
     motifs = reads.ligation_motifs(enz)
-    logger.info(f"[index:{lay.unit}] sralign index and restriction fragments ({enz}) ready; ligation junctions: "
-                f"{', '.join(motifs) or 'none (reads aligned in local mode)'}")
+    logger.info(f"[index:{lay.unit}] minimap2 index and restriction fragments ({enz}) ready; ligation junctions: "
+                f"{', '.join(motifs) or 'none (reads aligned uncut)'}")
     return 1
 
 
 # ------------------------------------------------------------------ one run part (job align-hic)
+def _minimap2_reads(log):
+    """Reads given to minimap2: the sum of its '[M::worker_pipeline...] mapped N sequences' lines."""
+    import re
+    return sum(int(x) for x in re.findall(r"mapped (\d+) sequences", open(log).read())) if os.path.isfile(log) else 0
+
 def _pairs_files(lay, tg):
     return [os.path.join(lay.pairs_dir, f"{tg}.{x}") for x in ("body", "header", "done")]
 
 
 def align_hic(lay, run_row, part, cfg, logger, force=False):
-    """Streams the two mates of one part of a Hi-C run into sralign, then hicstuff from the BAM files ->
-    sorted pairs of the part. Returns the number of pairs."""
-    require("sralign", "samtools")
+    """Aligns the two mates of one part of a Hi-C run (downloaded once) with minimap2, then hicstuff from the
+    BAM files -> sorted pairs of the part. Returns the number of pairs."""
+    require("minimap2", "samtools")
     import hicstuff.digest as hcd
     import hicstuff.pipeline as hpl
     import hicstuff.io as hio
@@ -117,7 +122,12 @@ def align_hic(lay, run_row, part, cfg, logger, force=False):
     _hicstuff_log(log)
     enz = _enzyme(lay, cfg)
     motifs = reads.ligation_motifs(enz) if a["hic_trim"] else []
-    preset = a["hic_preset"] if motifs else a["hic_preset_no_motif"]
+    preset = a["presets"]["short"]
+    t0 = time.time()
+    files = download.fetch(lay, r, cfg, logger, log)
+    if len(files) != 2:
+        raise StepError(f"{lay.unit}: Hi-C run {r['run']} has {len(files)} file(s), 2 needed (paired reads)")
+    t_download = time.time() - t0
     tmp = os.path.join(p["tmp"], tg)
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp)
@@ -125,21 +135,21 @@ def align_hic(lay, run_row, part, cfg, logger, force=False):
     awk_f = reads.write_awk(os.path.join(lay.hic_work, "scripts"), "hic_reads.awk", reads.HIC_READS_AWK)
     bams, metrics, cmds = [], [], []
     for mate in (1, 2):
-        bam, met = os.path.join(tmp, f"mate{mate}.bam"), os.path.join(tmp, f"mate{mate}.json")
+        bam, met = os.path.join(tmp, f"mate{mate}.bam"), os.path.join(tmp, f"mate{mate}.minimap2.log")
         bams.append(bam)
         metrics.append(met)
-        cmds.append(f"{reads.fastq_stream(r, mate, cfg)} "
+        # minimap2 writes its records in the order of its input: the two BAM files go together read by read
+        cmds.append(f"{reads.gzcat(files[mate - 1])} "
                     f"| {reads.awk()} -v N={n} -v K={part} -v PREFIX={r['run']} -v MOTIFS='{','.join(motifs)}' "
                     f"-v MINLEN={a['hic_trim_min_len']} -f {awk_f} "
-                    f"| sralign align -x {p['sri']} -U - --{preset} -p {max(1, T // 2)} --gpu {a['gpu']} -o - "
-                    f"--metrics {met} "
+                    f"| minimap2 -t {max(1, T // 2)} -ax {preset} {a['minimap2_opts']} {p['mmi']} - 2> {met} "
                     f"| samtools view -b -q {a['min_mapq']} -F 0x904 -o {bam} -")
     t0 = time.time()
     # both mates at once (two streams, half of the threads each); the job fails if either fails
     run(f"( {cmds[0]} ) & p1=$!; ( {cmds[1]} ) & p2=$!; wait $p1; r1=$?; wait $p2; r2=$?; "
         f"[ $r1 -eq 0 ] && [ $r2 -eq 0 ]", log, logger)
     t_align = time.time() - t0
-    nreads = [sum(int(x.get("reads", 0)) for x in json.load(open(m))) for m in metrics]
+    nreads = [_minimap2_reads(m) for m in metrics]
     if nreads[0] != nreads[1]:
         raise StepError(f"{lay.unit}: {r['run']} part {part}: {nreads[0]} reads in mate 1 but {nreads[1]} in mate 2 "
                         f"(truncated stream?)")
@@ -161,6 +171,7 @@ def align_hic(lay, run_row, part, cfg, logger, force=False):
         f"--parallel={T} -T {tmp} > {body}.part && mv {body}.part {body}", log, logger)
     npairs = sum(1 for _ in open(body))
     json.dump(dict(pairs=npairs, reads_per_mate=nreads[0], min_mapq=a["min_mapq"], preset=preset,
+                   download_seconds=round(t_download),
                    ligation_motifs=motifs, align_seconds=round(t_align), seconds=round(time.time() - t0)),
               open(done, "w"))
     shutil.rmtree(tmp, ignore_errors=True)

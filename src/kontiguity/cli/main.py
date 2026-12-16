@@ -21,7 +21,7 @@ import click
 
 from kontiguity import __version__
 
-# the external tools (sralign, minimap2, hicstuff...) are installed next to this Python by environment.yml:
+# the external tools (aria2c, minimap2, hicstuff...) are installed next to this Python by environment.yml:
 # make them visible even when the environment is not activated (workflow jobs run kontiguity by its
 # absolute path)
 _ENV_BIN = os.path.dirname(sys.executable)
@@ -104,14 +104,15 @@ reads_options = _opts(
     click.option("--logan-url", help="Logan contigs URL template [{acc} placeholder]."),
     click.option("--max-gb-per-job", type=float,
                  help="Runs with more bases are aligned in several jobs (parts), so that each stays under 24 h [200]."),
+    click.option("--download-connections", type=int, help="aria2c connections per downloaded file [8]."),
+    click.option("--keep-downloads", is_flag=True, default=None,
+                 help="Keep the downloaded reads (deleted by default once no step needs them)."),
 )
 align_options = _opts(
     click.option("--min-mapq", type=int, help="Minimal MAPQ of both Hi-C mates [10] (30 in kontiguity < 0.6)."),
     click.option("--no-hic-trim", is_flag=True, default=None,
-                 help="Do not cut the Hi-C reads at their ligation junction (they are then aligned in local mode)."),
-    click.option("--hic-preset", help="sralign preset of the (cut) Hi-C reads [very-sensitive]."),
-    click.option("--wgs-preset", help="sralign preset of the WGS read bin [sensitive-local]."),
-    click.option("--gpu", type=click.Choice(["auto", "on", "off"]), help="sralign GPU use [auto]."),
+                 help="Do not cut the Hi-C reads at their ligation junction."),
+    click.option("--minimap2-opts", help="Extra minimap2 options of the read alignments (WGS and Hi-C), quoted."),
 )
 retrieve_options = _opts(
     click.option("--min-contig-len", type=int, help="Minimal contig length in bp [1000]."),
@@ -194,8 +195,8 @@ all_step_options = _opts(reads_options, align_options, retrieve_options, filter_
 MAP = {
     "threads": [("threads",)], "keep_tmp": [("keep_tmp",)], "keep_mcool": [("map", "keep_mcool")], "tmp_dir": [("tmp_dir",)],
     "no_tmp": [("no_tmp",)], "logan_url": [("logan", "url")], "max_gb_per_job": [("reads", "max_gb_per_job")],
-    "min_mapq": [("align", "min_mapq")], "hic_preset": [("align", "hic_preset")], "wgs_preset": [("align", "wgs_preset")],
-    "gpu": [("align", "gpu")],
+    "min_mapq": [("align", "min_mapq")], "minimap2_opts": [("align", "minimap2_opts")],
+    "download_connections": [("download", "connections")], "keep_downloads": [("download", "keep")],
     "megahit_opts": [("retrieve", "megahit_opts")], "flye_opts": [("retrieve", "flye_opts")],
     "min_contig_len": [("retrieve", "min_contig_len"), ("filter", "min_contig_len")],
     "max_ref_cov": [("filter", "max_ref_cov")], "min_identity": [("filter", "min_identity")],
@@ -486,30 +487,86 @@ def job_cmd(name, outdir, unit, run_id, part, threads, force, verbose):
         sys.exit(1)
 
 
-@cli.command("dtol")
-@click.option("-o", "--output", required=True, help="Output table (.tsv or .csv).")
-@click.option("--species", multiple=True, help="Keep species matching this regular expression (repeatable).")
-@click.option("--ref-policy", type=click.Choice(["all", "latest", "annotated"]), default="all", show_default=True,
-              help="Which assemblies of a species become references.")
-@click.option("--primary-only", is_flag=True, help="Drop alternate-haplotype assemblies.")
-@click.option("--wgs-tech", type=CSV(), help="Keep only WGS runs of these technologies (hifi,clr,ont,short).")
-@click.option("--max-records", type=int, help="Only fetch the first N portal records (tests).")
-@click.option("--from-json", type=click.Path(exists=True), help="Parse a saved portal dump instead of querying the API.")
-@click.option("--save-json", help="Save the raw portal records (to re-use with --from-json).")
-@click.option("--url", default=None, help="Portal API URL.")
-@click.option("-t", "--threads", type=int, default=8, show_default=True)
-@click.option("-v", "--verbose", is_flag=True)
-def dtol_cmd(output, species, ref_policy, primary_only, wgs_tech, max_records, from_json, save_json, url, threads, verbose):
-    """Build a sample table from the Darwin Tree of Life portal: species with an assembly, Hi-C and WGS runs."""
+def _species_options(f):
+    for o in reversed([
+        click.option("-o", "--output", required=True, help="Output table (.tsv or .csv)."),
+        click.option("--clade", help="Only species of this clade: a name (Amoebozoa, Saccharomycotina...) or an "
+                                     "NCBI taxonomy id."),
+        click.option("--max-species", type=int, default=0, show_default=True,
+                     help="At most this many species (0: all). ena: chromosome-level assemblies and the most Hi-C "
+                          "data first; dtol: in the order of the portal."),
+        click.option("--species", multiple=True, help="Keep species matching this regular expression (repeatable)."),
+        click.option("--wgs-tech", type=CSV(), help="Keep only WGS runs of these technologies (hifi,clr,ont,short)."),
+        click.option("--primary-only", is_flag=True, help="dtol: drop alternate-haplotype assemblies."),
+        click.option("-t", "--threads", type=int, default=8, show_default=True),
+        click.option("-v", "--verbose", is_flag=True),
+    ]):
+        f = o(f)
+    return f
+
+
+def _dtol(output, clade, max_species, species, wgs_tech, primary_only, threads, verbose, ref_policy, max_records,
+          from_json, save_json, url):
     from kontiguity.dtol import dtol_table, EmptyTable
     from kontiguity.settings import DEFAULTS
     logger = get_logger(os.path.dirname(os.path.abspath(output)), verbose=verbose)
     try:
-        df = dtol_table(output, url or DEFAULTS["urls"]["dtol"], ref_policy, primary_only, wgs_tech, list(species),
-                        max_records, threads, save_json, from_json, logger)
+        policy = {"best": "latest", None: "all"}.get(ref_policy, ref_policy)
+        df = dtol_table(output, url or DEFAULTS["urls"]["dtol"], policy, primary_only, wgs_tech,
+                        list(species), max_records, threads, save_json, from_json, logger, clade, max_species)
     except (EmptyTable, RuntimeError) as e:
         raise click.ClickException(str(e))
     click.echo(f"{df.name.nunique()} species, {len(df)} (species, assembly) rows -> {output}")
+
+
+@cli.command("species")
+@click.option("--database", type=click.Choice(["dtol", "ena", "sra", "insdc"]), default="dtol", show_default=True,
+              help="dtol: the Darwin Tree of Life portal; ena (= sra, insdc): every public run and assembly of "
+                   "the INSDC archives (ENA mirrors the NCBI SRA), by --clade.")
+@_species_options
+@click.option("--max-runs", type=int, default=4, show_default=True,
+              help="ena: at most this many Hi-C runs and this many WGS runs per species (the largest; WGS runs of "
+                   "the same samples / studies as the Hi-C runs first). 0: all.")
+@click.option("--ref-policy", type=click.Choice(["best", "latest", "all", "annotated"]), default=None,
+              help="Which assemblies of a species become references [dtol: all; ena: best = one, the highest "
+                   "assembly level, then the oldest accession]. annotated: dtol only.")
+@click.option("--max-records", type=int, help="dtol: only fetch the first N portal records (tests).")
+@click.option("--from-json", type=click.Path(exists=True), help="dtol: parse a saved portal dump instead of the API.")
+@click.option("--save-json", help="dtol: save the raw portal records (to re-use with --from-json).")
+@click.option("--url", default=None, help="dtol: portal API URL.")
+def species_cmd(database, output, clade, max_species, species, wgs_tech, primary_only, threads, verbose, max_runs,
+                ref_policy, max_records, from_json, save_json, url):
+    """Build a sample table of species with an assembly, a Hi-C run and a WGS run, from the Darwin Tree of
+    Life portal or from ENA / SRA, optionally restricted to a clade and to a number of species."""
+    if database == "dtol":
+        return _dtol(output, clade, max_species, species, wgs_tech, primary_only, threads, verbose, ref_policy,
+                     max_records, from_json, save_json, url)
+    if not clade:
+        raise click.UsageError(f"--database {database} needs --clade (e.g. --clade Amoebozoa, or a taxonomy id)")
+    from kontiguity.insdc import insdc_table
+    from kontiguity.dtol import EmptyTable
+    logger = get_logger(os.path.dirname(os.path.abspath(output)), verbose=verbose)
+    try:
+        df = insdc_table(output, clade, max_species, max_runs, "best" if ref_policy in (None, "annotated") else ref_policy,
+                         wgs_tech, list(species), threads, logger)
+    except (EmptyTable, RuntimeError) as e:
+        raise click.ClickException(str(e))
+    click.echo(f"{df.name.nunique()} species, {len(df)} (species, assembly) rows -> {output}")
+
+
+@cli.command("dtol")
+@_species_options
+@click.option("--ref-policy", type=click.Choice(["all", "latest", "annotated"]), default="all", show_default=True,
+              help="Which assemblies of a species become references.")
+@click.option("--max-records", type=int, help="Only fetch the first N portal records (tests).")
+@click.option("--from-json", type=click.Path(exists=True), help="Parse a saved portal dump instead of querying the API.")
+@click.option("--save-json", help="Save the raw portal records (to re-use with --from-json).")
+@click.option("--url", default=None, help="Portal API URL.")
+def dtol_cmd(output, clade, max_species, species, wgs_tech, primary_only, threads, verbose, ref_policy, max_records,
+             from_json, save_json, url):
+    """Build a sample table from the Darwin Tree of Life portal (= kontiguity species --database dtol)."""
+    _dtol(output, clade, max_species, species, wgs_tech, primary_only, threads, verbose, ref_policy, max_records,
+          from_json, save_json, url)
 
 
 @cli.command("status")

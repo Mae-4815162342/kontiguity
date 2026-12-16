@@ -10,7 +10,7 @@ import traceback
 
 import pandas as pd
 
-from kontiguity import reads
+from kontiguity import download, reads
 from kontiguity.settings import STEPS, PER_RUN, JOBS, JOB_ORDER, job_resources
 from kontiguity.utils.runner import Layout, StepError, set_tmp_dir
 
@@ -231,15 +231,23 @@ def cleanup(step, lay, cfg, logger):
     A step re-run later (--force) streams the reads again."""
     if step in ("map", "describe") and cfg["map"].get("keep_mcool", True):
         keep_mcool(lay, logger)
-    if not cfg.get("no_tmp"):
-        return
     from kontiguity.samples import load_samples
-    gone = []
     try:
         all_units = load_samples(lay.outdir)
         sibs = [Layout(lay.outdir, r) for r in all_units[all_units.species == lay.species].to_dict("records")]
     except Exception:   # noqa: BLE001 - no samples.tsv (unit tests): this unit only
         sibs = [lay]
+    # downloaded reads: deleted (whatever --no-tmp) once every reference of the species is past them
+    if step in ("assemble", "map") and not (cfg.get("keep_tmp") or cfg.get("download", {}).get("keep")):
+        if all(s.is_done(step) or s.unit == lay.unit for s in sibs):
+            try:
+                ids = [x["run"] for x in reads.runs_of(lay, "wgs" if step == "assemble" else "hic")]
+            except StepError:
+                ids = []
+            download.remove(lay, ids, logger)
+    if not cfg.get("no_tmp"):
+        return
+    gone = []
     if step == "assemble":
         gone += [lay.retrieve_work] if lay.tmp else [lay.bins_dir] + [
             os.path.join(lay.retrieve_work, f) for f in os.listdir(lay.retrieve_work)

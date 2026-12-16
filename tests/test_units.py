@@ -1,5 +1,6 @@
 """Fast unit tests (no external tool, no network, no downloaded data):  pytest tests/test_units.py"""
 import os
+import shutil
 
 import numpy as np
 import pandas as pd
@@ -7,6 +8,7 @@ import pytest
 
 from kontiguity import dtol, logan, samples
 from kontiguity.fasta import parse_ena_header
+from kontiguity.utils.runner import StepError
 from kontiguity.classification.model import MLPEnsemble
 from kontiguity.classification.features import hand_feats, NAMES
 
@@ -140,6 +142,11 @@ def test_job_resources_and_old_configs():
            "retrieve": {"aligner": "minimap2", "min_contig_len": 500}}
     m = _migrate(copy.deepcopy(old))
     assert set(m) == {"map", "retrieve"} and m["map"] == {"resolutions": [1000]} and m["retrieve"] == {"min_contig_len": 500}
+    # sralign / stream options of kontiguity 0.6 (minimap2 and downloads since 0.7)
+    m = _migrate({"align": {"wgs_preset": "sensitive-local", "gpu": "auto", "hic_preset": "very-sensitive",
+                            "hic_preset_no_motif": "x", "long_read_preset": "y", "min_mapq": 10},
+                  "reads": {"curl_retries": 30, "max_gb_per_job": 100}})
+    assert m == {"align": {"min_mapq": 10}, "reads": {"max_gb_per_job": 100}}, m
     # every step belongs to exactly one job, in order
     assert sum((j["steps"] for j in JOBS.values()), []) == ["prepare", "align_wgs", "prepare", "assemble", "filter",
                                                            "index", "align_hic", "map", "classify", "describe"]
@@ -160,7 +167,7 @@ def _awk(prog, text, **v):
 def test_hic_read_stream(tmp_path):
     """Hi-C stream of one mate: part selection (read i -> part i % N, same for both mates), renaming in natural
     order, cut at the first ligation junction (5' part + half-site), minimal length, no cut without motif."""
-    from kontiguity.reads import HIC_READS_AWK, PART_AWK, PAIR_PART_AWK, ligation_motifs
+    from kontiguity.reads import HIC_READS_AWK, PART_AWK, ligation_motifs
     prog = str(tmp_path / "hic.awk")
     open(prog, "w").write(HIC_READS_AWK)
     left, right = "ACGTACGTTTACGGCATTAC", "CCCCCCCCCCAAAAAAAAAA"
@@ -182,9 +189,6 @@ def test_hic_read_stream(tmp_path):
     assert nomotif[5] == reads[1][1] and nomotif[4] == f"@P.{2:012d}"
     one = _awk(PART_AWK, _fq(reads), N=4, K=1).splitlines()
     assert [l.split()[0] for l in one[::4]] == ["@A0:1:Z", "@A0:5:Z", "@A0:9:Z"]
-    pairs = "".join(f"@r{i}\tAC\t+\tII\t@r{i}\tGT\t+\tII\n" for i in range(5))
-    inter = _awk(PAIR_PART_AWK, pairs, N=2, K=0).splitlines()
-    assert inter[0::4] == ["@r0", "@r0", "@r2", "@r2", "@r4", "@r4"] and inter[1:4] == ["AC", "+", "II"]
 
 
 def test_ligation_motifs():
@@ -314,7 +318,7 @@ def test_dtol_enrich_detail_and_ena(tmp_path, monkeypatch):
         raise RuntimeError("404")
     calls = []
 
-    def fake_ena(result, tax, fields):
+    def fake_ena(result, tax, fields, strategies=None):
         calls.append(tax)
         return [dict(hic, run_accession="ERR3"), dict(wgs, run_accession="ERR4")] if result == "read_run" \
             else [{"accession": "GCA_2", "version": "3", "assembly_title": "x"}]
@@ -572,85 +576,6 @@ def test_centromere_detection_synthetic(tmp_path):
     assert len(t) == 0
 
 
-def test_resumable_stream(monkeypatch):
-    """kontiguity.stream: identical bytes when the server drops the connection, with and without Range support."""
-    import http.server
-    import io
-    import threading
-    from kontiguity.stream import stream
-    data = bytes(range(256)) * 4000            # 1 MB
-    state = {"n": 0}
-
-    class H(http.server.BaseHTTPRequestHandler):
-        range_ok = True
-
-        def log_message(self, *a):
-            pass
-
-        def do_GET(self):
-            state["n"] += 1
-            start = 0
-            rg = self.headers.get("Range")
-            if rg and self.range_ok:
-                start = int(rg.split("=")[1].split("-")[0])
-                self.send_response(206)
-                self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
-            else:
-                self.send_response(200)
-            self.send_header("Content-Length", str(len(data) - start))
-            self.end_headers()
-            cut = 300_000 if state["n"] <= 3 else len(data)      # three dropped connections
-            self.wfile.write(data[start:start + cut])
-            self.close_connection = True
-
-    for range_ok in (True, False):
-        state["n"] = 0
-        H.range_ok = range_ok
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        out = io.BytesIO()
-        import kontiguity.stream as ks
-        monkeypatch.setattr(ks.time, "sleep", lambda s: None)    # no back-off in the test
-        stream(f"http://127.0.0.1:{srv.server_address[1]}/x", out, retries=5, log=io.StringIO())
-        srv.shutdown()
-        assert out.getvalue() == data and state["n"] == 4, (range_ok, state["n"], len(out.getvalue()))
-
-
-def test_stream_fatal_errors(monkeypatch):
-    """kontiguity.stream: a missing file (HTTP 404) or an HTML page instead of gzip data stop at once."""
-    import http.server
-    import io
-    import threading
-    import kontiguity.stream as ks
-    calls = {"n": 0}
-
-    class H(http.server.BaseHTTPRequestHandler):
-        def log_message(self, *a):
-            pass
-
-        def do_GET(self):
-            calls["n"] += 1
-            if self.path.startswith("/missing"):
-                self.send_error(404)
-                return
-            body = b"<html>maintenance</html>"
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    monkeypatch.setattr(ks.time, "sleep", lambda s: None)
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{srv.server_address[1]}"
-    for path, msg in (("/missing/r.fastq.gz", "HTTP 404"), ("/page/r.fastq.gz", "not gzip")):
-        calls["n"], log = 0, io.StringIO()
-        with pytest.raises(SystemExit):
-            ks.stream(base + path, io.BytesIO(), retries=5, log=log)
-        assert calls["n"] == 1 and msg in log.getvalue(), (path, calls, log.getvalue())
-    srv.shutdown()
-
-
 def test_run_names_failed_commands(tmp_path):
     """run(): the error names the commands of the pipeline that failed and shows the side logs."""
     from kontiguity.utils.runner import run, StepError, pipeline_names
@@ -665,75 +590,48 @@ def test_run_names_failed_commands(tmp_path):
     assert run("seq 1 10 | cat > /dev/null", log) == 0 and not (tmp_path / "a.log.status").exists()
 
 
-def test_stream_checks_resumed_bytes(monkeypatch):
-    """kontiguity.stream: a server answering a Range request with other bytes (shifted, as seen at ENA) is caught
-    by the overlap check and the stream goes on correctly from the whole file; the MD5 is checked at the end."""
-    import hashlib
-    import http.server
-    import io
-    import threading
-    import kontiguity.stream as ks
-    data = bytes((i * 7 + i // 251) % 256 for i in range(3_000_000))
-    st = {"n": 0}
-
-    class H(http.server.BaseHTTPRequestHandler):
-        def log_message(self, *a):
-            pass
-
-        def do_GET(self):
-            st["n"] += 1
-            rg = self.headers.get("Range")
-            start = int(rg.split("=")[1].split("-")[0]) if rg else 0
-            sent = start + 4096 if rg else 0              # wrong bytes behind a right Content-Range
-            self.send_response(206 if rg else 200)
-            if rg:
-                self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
-            self.send_header("Content-Length", str(len(data) - start))
-            self.end_headers()
-            body = data[sent:] + bytes(sent - start)
-            self.wfile.write(body[:2_500_000] if st["n"] == 1 else body)  # first connection dropped
-            self.close_connection = True
-
-    monkeypatch.setattr(ks.time, "sleep", lambda s: None)
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    url = f"http://127.0.0.1:{srv.server_address[1]}/r.bin"
-    out, log = io.BytesIO(), io.StringIO()
-    ks.stream(url, out, retries=5, log=log, md5=hashlib.md5(data).hexdigest())
-    assert out.getvalue() == data and st["n"] == 3, (st, log.getvalue())
-    assert "does not match" in log.getvalue() and "overlap match" in log.getvalue(), log.getvalue()
-    st["n"] = 0
-    with pytest.raises(SystemExit) as e:                    # a wrong MD5 fails the stream
-        ks.stream(url, io.BytesIO(), retries=5, log=io.StringIO(), md5="0" * 32)
-    assert e.value.code == 3
-    srv.shutdown()
-
-
-def test_ena_search_pages_and_cut_answers(monkeypatch):
-    """dtol: ENA searches go by pages (offset), and an answer cut by the server (not JSON) is asked again."""
+def test_ena_search_strategies_and_cut_answers(monkeypatch):
+    """dtol: one ENA search per species, for the WGS/WGA/Hi-C runs only, with no parameter ENA refuses (it takes
+    no offset nor sortFields); an answer cut by the server (not JSON) is asked again, then strategy by
+    strategy."""
     import json as _json
     import kontiguity.dtol as D
-    rows = [{"run_accession": f"ERR{i:07d}", "library_strategy": "WGS"} for i in range(12)]
+    rows = [{"run_accession": f"ERR{i:07d}", "library_strategy": ["WGS", "Hi-C", "RNA-Seq"][i % 3]}
+            for i in range(30)]
     calls = []
 
     class R:
-        def __init__(self, text):
-            self.status_code, self.text = 200, text
+        def __init__(self, text, code=200):
+            self.status_code, self.text = code, text
 
         def json(self):
             return _json.loads(self.text)
 
     def get(url, params, timeout):
-        calls.append(params["offset"])
-        text = _json.dumps(rows[params["offset"]:params["offset"] + params["limit"]])
-        if len(calls) == 2:
-            text = text[:len(text) // 2]               # the second answer is cut
-        return R(text)
+        allowed = {"result", "query", "fields", "format", "limit"}           # what ENA's /search takes
+        if set(params) - allowed:
+            return R('{"message":"unsupported param %s"}' % (set(params) - allowed).pop(), 400)
+        q = params["query"]
+        calls.append(q)
+        strats = [x for x in ("WGS", "WGA", "Hi-C", "RNA-Seq") if f'library_strategy="{x}"' in q] or None
+        sel = [r for r in rows if strats is None or r["library_strategy"] in strats]
+        text = _json.dumps(sel)
+        return R(text[:len(text) // 2] if len(sel) > limit else text)     # too long: cut by the server
 
     monkeypatch.setattr(D.requests, "get", get)
     monkeypatch.setattr("time.sleep", lambda s: None)
-    got = D._ena("read_run", "3702", D.RUN_FIELDS, page=5)
-    assert got == rows and calls == [0, 5, 5, 10], calls
+    want = [r for r in rows if r["library_strategy"] != "RNA-Seq"]
+    limit = 100
+    assert D._ena("read_run", "878968", D.RUN_FIELDS, strategies=D.RUN_STRATEGIES) == want
+    assert len(calls) == 1 and calls[0].startswith("(tax_eq(878968)) AND (library_strategy=") and "Hi-C" in calls[0]
+    calls.clear()
+    limit = 12                                          # 20 runs at once: cut; 10 per strategy: fine
+    got = D._ena("read_run", "3702", D.RUN_FIELDS, strategies=D.RUN_STRATEGIES)
+    assert sorted(r["run_accession"] for r in got) == sorted(r["run_accession"] for r in want)
+    assert len(calls) == 5, calls                       # cut twice, then WGS, WGA, Hi-C
+    limit = 5
+    with pytest.raises(RuntimeError, match="cut by ENA every time"):
+        D._ena("read_run", "3702", D.RUN_FIELDS, strategies=D.RUN_STRATEGIES)
 
 
 def test_reference_download_checked(tmp_path, monkeypatch):
@@ -766,4 +664,256 @@ def test_reference_download_checked(tmp_path, monkeypatch):
     dest = str(tmp_path / "download.fa.gz")
     R.download_assembly("GCA_1.1", dest, cfg, str(tmp_path / "log"), logging.getLogger("t"))
     assert st["n"] == 2 and open(dest, "rb").read() == body
+    srv.shutdown()
+
+
+def _range_server(data, mode, cut_first=True):
+    """A local HTTP server of `data` that honours Range requests ('honest'), or answers a resumed request
+    (Range from a byte > 0) with other bytes behind a right header ('shifted', as seen at ENA). Its first long
+    answer is cut (a dropped connection)."""
+    import http.server
+    import threading
+    st = {"cut": not cut_first, "get": 0}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            st["get"] += 1
+            rg = self.headers.get("Range")
+            start, end = 0, len(data) - 1
+            if rg:
+                a, b = rg.split("=")[1].split("-")
+                start, end = int(a), (int(b) if b else len(data) - 1)
+            sent = start + 4096 if (rg and start and mode == "shifted") else start
+            n = end - start + 1
+            self.send_response(206 if rg else 200)
+            if rg:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+            self.send_header("Content-Length", str(n))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            body = (data[sent:] + bytes(4096))[:n]
+            if not st["cut"] and n > len(data) // 3:
+                st["cut"] = True
+                self.wfile.write(body[:n // 3])
+                self.wfile.flush()
+                self.connection.shutdown(2)
+                return
+            self.wfile.write(body)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, st
+
+
+@pytest.mark.skipif(not shutil.which("aria2c"), reason="aria2c not installed")
+def test_download_aria2(tmp_path, monkeypatch):
+    """download.fetch: an ENA run is downloaded once with aria2c (MD5 checked), resumed after a dropped
+    connection; a server answering a resumed request with other bytes is caught (range / checksum error) and
+    the file is downloaded again; the parts of a run share the download, deleted by download.remove."""
+    import gzip
+    import hashlib
+    import logging
+    import random
+    from kontiguity import download
+    from kontiguity.settings import DEFAULTS
+    import copy
+    monkeypatch.setattr(download.time, "sleep", lambda s: None)
+    rng = random.Random(1)
+    data = gzip.compress("".join(f"@r{i}\n{''.join(rng.choice('ACGT') for _ in range(100))}\n+\n{'I' * 100}\n"
+                                 for i in range(20000)).encode())
+    md5 = hashlib.md5(data).hexdigest()
+    cfg = copy.deepcopy(DEFAULTS)
+    cfg["download"].update(connections=4, tries=3, retry_wait=1)
+
+    class Lay:
+        unit, species_tmp = "Sp/GCA_1.1", str(tmp_path / "tmp" / "Sp")
+    log = str(tmp_path / "dl.log")
+    for mode in ("honest", "shifted"):
+        srv, st = _range_server(data, mode)
+        url = f"http://127.0.0.1:{srv.server_address[1]}/ERR1.fastq.gz"
+        r = dict(run=f"ERR_{mode}", kind="wgs", source="ena", layout="SINGLE", urls=url, md5=md5)
+        files = download.fetch(Lay, r, cfg, logging.getLogger("t"), log)
+        assert len(files) == 1 and open(files[0], "rb").read() == data, mode
+        n = st["get"]
+        assert download.fetch(Lay, r, cfg, logging.getLogger("t"), log) == files and st["get"] == n  # shared
+        srv.shutdown()
+    bad = dict(run="ERR_bad", kind="wgs", source="ena", layout="SINGLE", urls=url, md5="0" * 32)
+    srv, st = _range_server(data, "honest", cut_first=False)
+    bad["urls"] = f"http://127.0.0.1:{srv.server_address[1]}/ERR1.fastq.gz"
+    cfg["download"]["attempts"] = 2
+    with pytest.raises(StepError, match="download failed 2 times"):           # a wrong MD5 is never accepted
+        download.fetch(Lay, bad, cfg, logging.getLogger("t"), log)
+    srv.shutdown()
+    download.remove(Lay, ["ERR_honest", "ERR_shifted", "ERR_bad"], logging.getLogger("t"))
+    assert not os.listdir(tmp_path / "tmp" / "Sp" / "downloads")
+
+
+def test_insdc_species_by_clade(tmp_path, monkeypatch):
+    """kontiguity species --database ena: clade -> taxid, Hi-C runs and assemblies of the clade, species having
+    both (strains grouped), WGS runs per species, at most max_runs runs and one assembly, max_species species
+    (chromosome-level assemblies first); only parameters ENA's /search takes."""
+    import json as _json
+    import re as _re
+    import kontiguity.dtol as D
+    import kontiguity.insdc as I
+    tax = {"Amoebozoa": "554915", "Dictyostelium discoideum": "44689", "Acanthamoeba castellanii": "5755",
+           "Physarum polycephalum": "5791"}
+    hic = [dict(run_accession=f"SRR{i}", tax_id="352472", scientific_name="Dictyostelium discoideum AX4",
+                library_strategy="Hi-C", library_layout="PAIRED", instrument_platform="ILLUMINA",
+                study_accession="PRJ1", sample_accession=f"SAM{i}", base_count=str(i * 1e9)) for i in range(1, 7)]
+    hic += [dict(run_accession="ERR9", tax_id="5755", scientific_name="Acanthamoeba castellanii",
+                 library_strategy="Hi-C", library_layout="PAIRED", instrument_platform="ILLUMINA",
+                 study_accession="PRJ2", sample_accession="SAMa", base_count="5e9"),
+            dict(run_accession="ERR8", tax_id="5791", scientific_name="Physarum polycephalum",
+                 library_strategy="Hi-C", library_layout="PAIRED", instrument_platform="ILLUMINA",
+                 study_accession="PRJ3", sample_accession="SAMp", base_count="9e9")]
+    asm = [dict(accession="GCA_000004695", version="1", tax_id="352472", scientific_name="Dictyostelium discoideum AX4",
+                assembly_level="chromosome", assembly_name="dicty_2.7"),
+           dict(accession="GCA_900000001", version="2", tax_id="44689", scientific_name="Dictyostelium discoideum",
+                assembly_level="scaffold", assembly_name="x"),
+           dict(accession="GCA_000313135", version="1", tax_id="5755", scientific_name="Acanthamoeba castellanii",
+                assembly_level="scaffold", assembly_name="Acastellanii"),
+           dict(accession="GCA_000413255", version="3", tax_id="5791", scientific_name="Physarum polycephalum",
+                assembly_level="contig", assembly_name="Ppol")]
+    wgs = {"44689": [dict(run_accession=f"DRR{i}", tax_id="44689", scientific_name="Dictyostelium discoideum",
+                          library_strategy="WGS", library_layout="PAIRED", instrument_platform="ILLUMINA",
+                          study_accession="PRJ9" if i else "PRJ1", sample_accession="SAMz", base_count=str(i + 1))
+                     for i in range(10)],
+           "5755": [dict(run_accession="SRR77", tax_id="5755", scientific_name="Acanthamoeba castellanii",
+                         library_strategy="WGS", library_layout="SINGLE", instrument_platform="PACBIO_SMRT",
+                         study_accession="PRJ2", sample_accession="SAMa", base_count="3e9")],
+           "5791": []}
+    calls = []
+
+    class R:
+        def __init__(self, obj, code=200):
+            self.status_code, self.text, self._o = code, _json.dumps(obj), obj
+
+        def json(self):
+            return self._o
+
+        def raise_for_status(self):
+            pass
+
+    def get(url, params=None, timeout=None):
+        if "/taxonomy/rest/tax-id/" in url:
+            tid = url.rsplit("/", 1)[1]
+            name = {v: k for k, v in tax.items()}.get(tid)
+            return R({"taxId": tid, "scientificName": name, "rank": "clade"} if name else {}, 200 if name else 404)
+        if "/taxonomy/rest/" in url:
+            name = url.rsplit("/", 1)[1].replace("%20", " ")
+            return R([{"taxId": tax[name], "scientificName": name, "rank": "species"}] if name in tax else [], 200)
+        if set(params) - {"result", "query", "fields", "format", "limit"}:
+            return R({"message": "unsupported param"}, 400)
+        q = params["query"]
+        calls.append(q)
+        ids = _re.findall(r"tax_(?:tree|eq)\((\d+)\)", q)
+        if params["result"] == "assembly":
+            return R(asm)
+        if 'library_strategy="Hi-C"' in q:
+            return R(hic)
+        return R(wgs.get(ids[0], []))
+
+    monkeypatch.setattr(D.requests, "get", get)
+    monkeypatch.setattr(I.requests, "get", get)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    out = str(tmp_path / "amoebae.tsv")
+    df = I.insdc_table(out, "Amoebozoa", max_species=0, max_runs=4, threads=2)
+    assert calls[0].startswith("(tax_tree(554915)) AND (library_strategy=\"Hi-C\")")
+    assert list(df.name) == ["Dictyostelium discoideum", "Acanthamoeba castellanii"]   # Physarum: no WGS run
+    d = df.iloc[0]
+    assert d.ref == "GCA_000004695.1"                     # chromosome level, strain AX4 grouped with the species
+    assert d.hic.split(";") == ["SRR6", "SRR5", "SRR4", "SRR3"]     # the 4 largest
+    assert d.wgs.split(";")[0] == "DRR0" and len(d.wgs.split(";")) == 4   # same study as the Hi-C first
+    assert pd.read_csv(out, sep="\t").shape[0] == 2
+    df = I.insdc_table(out, "554915", max_species=1, threads=1)
+    assert list(df.name) == ["Dictyostelium discoideum"]
+    assert I.species_name("Acanthamoeba sp. ATCC 30010") == "Acanthamoeba sp. ATCC 30010"
+
+
+def test_dtol_clade_and_max_species(monkeypatch):
+    """kontiguity species --database dtol --clade X: portal records kept by the ENA taxonomy lineage of their
+    tax_id; --max-species N keeps the first N species of the table."""
+    import kontiguity.dtol as D
+    import kontiguity.insdc as I
+    lineages = {"4932": "Eukaryota; Fungi; Dikarya; Ascomycota; Saccharomycotina; Saccharomycetes; ",
+                "7227": "Eukaryota; Metazoa; Arthropoda; Insecta; ", "147537": "Eukaryota; Fungi; Dikarya; Ascomycota; "}
+    names = {"4932": "Saccharomyces cerevisiae", "7227": "Drosophila melanogaster", "147537": "Saccharomycotina"}
+
+    class R:
+        status_code = 200
+
+        def __init__(self, o):
+            self.o = o
+
+        def json(self):
+            return self.o
+
+        def raise_for_status(self):
+            pass
+
+    def get(url, params=None, timeout=None):
+        tid = url.rsplit("/", 1)[1]
+        if "scientific-name" in url:
+            return R([{"taxId": "147537", "scientificName": "Saccharomycotina", "rank": "subphylum"}])
+        return R({"taxId": tid, "scientificName": names[tid], "lineage": lineages[tid]})
+
+    monkeypatch.setattr(I.requests, "get", get)
+    recs = [{"_id": names[t], "_source": {"tax_id": t}} for t in ("4932", "7227")]
+    assert [r["_id"] for r in D._in_clade(recs, "Saccharomycotina", 2, None)] == ["Saccharomyces cerevisiae"]
+    assert [r["_id"] for r in D._in_clade(recs, "147537", 2, None)] == ["Saccharomyces cerevisiae"]
+
+
+def test_reference_download_falls_back_to_ncbi(tmp_path, monkeypatch):
+    """prepare: an assembly that ENA answers with an error (not yet synchronised from NCBI, or ENA down) is
+    downloaded from the NCBI FTP site (folder name read from the listing); NCBI headers are typed."""
+    import gzip
+    import http.server
+    import logging
+    import threading
+    import kontiguity.reference as R
+    from kontiguity.fasta import parse_ena_header
+    body = gzip.compress(b">CM000150.1 Dictyostelium discoideum AX4 chromosome 1, whole genome shotgun sequence\n"
+                         + b"ACGT" * 1000 + b"\n")
+    seen = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            seen.append(self.path)
+            if self.path.startswith("/ena/"):
+                self.send_error(500)
+            elif self.path == "/ncbi/GCA/000/004/695/":
+                page = b'<a href="GCA_000004695.1_dicty_2.7/">GCA_000004695.1_dicty_2.7/</a>'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(page)))
+                self.end_headers()
+                self.wfile.write(page)
+            elif self.path == "/ncbi/GCA/000/004/695/GCA_000004695.1_dicty_2.7/GCA_000004695.1_dicty_2.7_genomic.fna.gz":
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_error(404)
+
+    monkeypatch.setattr(R.time, "sleep", lambda s: None)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    cfg = {"urls": {"ena_fasta": base + "/ena/{acc}.fa.gz", "ncbi_genomes": base + "/ncbi"},
+           "reference": {"wget_tries": 1, "wget_timeout": 10, "download_attempts": 5}}
+    dest = str(tmp_path / "download.fa.gz")
+    R.download_assembly("GCA_000004695.1", dest, cfg, str(tmp_path / "log"), logging.getLogger("t"))
+    assert open(dest, "rb").read() == body
+    assert sum(p.startswith("/ena/") for p in seen) == 2          # two errors from ENA, then NCBI
+    assert parse_ena_header(gzip.decompress(body).decode().split("\n")[0][1:])[:3] == ("CM000150.1", "chromosome", "1")
     srv.shutdown()

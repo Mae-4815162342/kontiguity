@@ -1,21 +1,18 @@
-"""Reads are never downloaded: every run is streamed into its aligner.
+"""The runs of every species: where their reads come from, how many jobs align them.
 
 runs.tsv (<outdir>/runs.tsv): one row per (species, kind, run), written once by 'kontiguity plan' /
 'kontiguity workflow' / 'kontiguity run' and read by every job, so that all jobs agree on it:
 
     species kind run  source layout tech  files urls bases parts logan
 
-* source  'local' (FASTQ files given on the command line), 'ena' (fastq.gz served over HTTPS by ENA, the
-          default for SRA/ENA runs: ENA mirrors the SRA) or 'sra' (runs without ENA fastq: fastq-dump --stdout);
+* source  'local' (FASTQ files given on the command line), 'ena' (fastq.gz served by ENA, downloaded with
+          aria2c: the default for SRA/ENA runs, ENA mirrors the SRA) or 'sra' (runs without ENA fastq:
+          fasterq-dump); see download.py;
 * bases   from ENA (base_count) or estimated from the size of local files;
 * parts   number of jobs the run is aligned in (reads.max_gb_per_job): read i goes to part i % parts, each
-          part streams the whole run and keeps its share (no file is split on disk);
-* logan   'available' / 'absent' / 'unknown' / 'disabled' (WGS runs; Logan contigs replace the alignment).
-
-The streams (fastq_stream) write the FASTQ of one mate on stdout:
-    local  pigz -dc / gzip -dc FILE
-    ena    python -m kontiguity.stream URL | gzip -dc   (resumes after dropped connections)
-    sra    fastq-dump --stdout --split-spot --skip-technical --readids ACC | (mate selected by name)
+          part reads the downloaded run and keeps its share (no file is split on disk);
+* logan   'available' / 'absent' / 'unknown' / 'disabled' (WGS runs; Logan contigs replace the alignment);
+* md5     MD5 of the ENA files (checked by aria2c).
 """
 import math
 import os
@@ -217,7 +214,7 @@ def tag(run, part):
     return run["run"] if parts(run) == 1 else f"{run['run']}.part{part}"
 
 
-# ------------------------------------------------------------------ streams
+# ------------------------------------------------------------------ read files
 def gzcat(path=None):
     """Decompression command (stdin when path is None)."""
     if path is not None and not path.endswith(".gz"):
@@ -228,27 +225,6 @@ def gzcat(path=None):
 
 def awk():
     return "mawk" if shutil.which("mawk") else "awk"
-
-
-def fastq_stream(run, mate, cfg):
-    """Shell command writing the FASTQ of one mate (1, 2; 1 for single-end runs) of a run on stdout."""
-    if run.get("kind") == "hic" and run.get("layout") != "SINGLE":
-        run = dict(run, layout="PAIRED")
-    if run["source"] == "local":
-        files = [f for f in run["files"].split(":") if f]
-        return gzcat(files[mate - 1])
-    if run["source"] == "ena":    # resumable stream (kontiguity.stream): survives dropped connections
-        urls = [u for u in run["urls"].split(";") if u]
-        sums = (run.get("md5") or "").split(";")
-        check = f" --md5 {sums[mate - 1]}" if len(sums) == len(urls) and sums[mate - 1] else ""
-        import sys
-        return (f"{shlex.quote(sys.executable)} -m kontiguity.stream --retries {cfg['reads']['curl_retries']}{check} "
-                f"{shlex.quote(urls[mate - 1])} | {gzcat()}")
-    if run["source"] == "sra":
-        sel = "" if run.get("layout") != "PAIRED" else \
-            (f" | {awk()} 'NR % 4 == 1 {{ n = split($1, a, \".\"); keep = (a[n] == \"{mate}\") }} keep'")
-        return f"fastq-dump --stdout --split-spot --skip-technical --readids {shlex.quote(run['run'])}{sel}"
-    raise StepError(f"run {run['run']}: unknown read source '{run['source']}'")
 
 
 # Hi-C reads, mate by mate: part selection (read i -> part i % N), renaming <prefix>.<i, 12 digits> (in
@@ -266,9 +242,8 @@ NR % 4 == 2 { s = $0; cut = length(s)
 NR % 4 == 0 { printf "@%s.%012d\n%s\n+\n%s\n", PREFIX, k, substr(s, 1, cut), substr($0, 1, cut) }
 """
 
-# one record out of N (parts of a single-end run or of an interleaved stream of pairs: one line per pair)
+# one record out of N (part K of N of a FASTQ file; the two mates of a paired run are read the same way)
 PART_AWK = r"""NR % 4 == 1 { keep = ((int((NR - 1) / 4)) % N == K) } keep"""
-PAIR_PART_AWK = r"""BEGIN { FS = "\t" } ((NR - 1) % N == K) { print $1 "\n" $2 "\n" $3 "\n" $4 "\n" $5 "\n" $6 "\n" $7 "\n" $8 }"""
 
 
 def write_awk(directory, name, text):

@@ -12,7 +12,7 @@ IN=(-n "Saccharomyces simulatus" -r "$S/reference.fa" --chroms "$S/chromosomes.c
     --wgs "$S/wgs_R1.fq.gz:$S/wgs_R2.fq.gz" --hic "$S/hic_R1.fq.gz:$S/hic_R2.fq.gz" --hic-protocol "Arima v2")
 SMALL=(--res align-wgs=4,8,1 --res contigs=4,8,1 --res align-hic=4,8,1 --res analyse=4,8,1)
 
-# 1. local files, short reads (sralign read bin, MEGAHIT), Hi-C cut at the ligation junctions + sralign +
+# 1. local files, short reads (minimap2 read bin, MEGAHIT), Hi-C cut at the ligation junctions + minimap2 +
 #    hicstuff from the BAM files, through the Snakemake workflow on this machine
 kontiguity workflow -o "$W/short" "${IN[@]}" --known "$S/truth.fa" "${SMALL[@]}"
 snakemake -s "$W/short/workflow/Snakefile" --configfile "$W/short/workflow/config.yaml" \
@@ -36,11 +36,11 @@ assert abs(a["pairs"] - b["pairs"]) <= 1e-4 * a["pairs"] and abs(a["pcr_duplicat
 print(f"parts: {b['pairs']:,} pairs in 3 parts, {a['pairs']:,} in one job")
 PY
 
-# 3. HiFi reads (sralign, Flye + tandem circles), up to the new reference
+# 3. HiFi reads (minimap2 map-hifi, Flye + tandem circles), up to the new reference
 kontiguity run -o "$W/hifi" -n "Saccharomyces simulatus" -r "$S/reference.fa" --chroms "$S/chromosomes.csv" \
     --wgs "$S/hifi.fq.gz" --wgs-tech hifi --hic "$S/hic_R1.fq.gz:$S/hic_R2.fq.gz" --no-logan -t 4 --to filter
 cut -f1,3,5,11,12 "$W"/hifi/*/work/*/contigs/contigs_info.tsv
 
-# 4. streams from a mock ENA / Logan bucket / fastq-dump, through the workflow
+# 4. downloads from a mock ENA / Logan bucket / fasterq-dump (aria2c, MD5), through the workflow
 python "$HERE/mock_network_run.py" "$S" "$W/mock"
 for d in short parts hifi mock; do kontiguity status -o "$W/$d"; done

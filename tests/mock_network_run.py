@@ -1,20 +1,21 @@
-"""End-to-end test of the streaming code paths against a local mock server (no internet needed), run through
+"""End-to-end test of the download code paths against a local mock server (no internet needed), run through
 the Snakemake workflow on this machine.
 
   * reference GCA_TEST000001.1  -> mock ENA fasta API (ENA-style headers)
   * WGS run SRR0000001          -> mock Logan bucket: contigs exist, so the run gets NO alignment job
   * WGS run ERR9000003          -> mock ENA fastq, base_count above --max-gb-per-job: aligned in 2 parts
-                                   (kontiguity.stream, interleaved, read i -> part i % 2)
-  * WGS run ERR9000004 (HiFi)   -> mock ENA fastq, one part: sralign downloads it itself (--sra, mock ENA
-                                   API with --ena-base; resumes and MD5 checked by sralign)
-  * Hi-C run ERR9000001         -> absent from ENA: streamed by fastq-dump --stdout (a fake fastq-dump here,
-                                   writing the first half of the simulated Hi-C reads with --readids names)
-  * Hi-C run ERR9000002         -> mock ENA fastq (second half of the Hi-C reads), kontiguity.stream
-The ENA filereports carry the real MD5 of every file (checked at the end of every stream).
+                                   (downloaded once with aria2c, read i -> part i % 2)
+  * WGS run ERR9000004 (HiFi)   -> mock ENA fastq, one part (aria2c, minimap2 -x map-hifi)
+  * Hi-C run ERR9000001         -> absent from ENA: fasterq-dump (a fake fasterq-dump here, writing the
+                                   first half of the simulated Hi-C reads as ACC_1.fastq / ACC_2.fastq)
+  * Hi-C run ERR9000002         -> mock ENA fastq (second half of the Hi-C reads), aria2c
+The ENA filereports carry the real MD5 of every file (checked by aria2c). The downloads are deleted once the
+read bins are assembled (WGS) and the pairs merged (Hi-C).
 
     python tests/mock_network_run.py SIM_DIR OUTDIR
 """
 import functools
+import glob
 import gzip
 import hashlib
 import http.server
@@ -58,20 +59,21 @@ for r in (1, 2):
             out.write(f"@ERR9000002.{(i - n) // 4 + 1} {r}\n{lines[i + 1]}+\n{lines[i + 3]}")
     shutil.copy(f"{SIM}/wgs_R{r}.fq.gz", f"{SRV}/ena/files/ERR9000003_{r}.fastq.gz")
 shutil.copy(f"{SIM}/hifi.fq.gz", f"{SRV}/ena/files/ERR9000004.fastq.gz")
-# first half of the Hi-C reads as 'fastq-dump --readids' would write them (interleaved, ACC.i.1 / ACC.i.2)
-with open(f"{SRV}/ERR9000001.interleaved.fq", "w") as out:
-    for i in range(0, len(halves[1]), 4):
-        for r in (1, 2):
-            L = halves[r]
-            out.write(f"@ERR9000001.{i // 4 + 1}.{r} c{i // 4} length={len(L[i + 1]) - 1}\n{L[i + 1]}+\n{L[i + 3]}")
-with open(f"{BIN}/fastq-dump", "w") as fh:
-    fh.write(f"#!/bin/sh\n# fake fastq-dump --stdout ... ACC\necho \"fastq-dump $*\" >> {BIN}/calls.log\n"
-             f"for a; do acc=$a; done\nexec cat {SRV}/$acc.interleaved.fq\n")
-os.chmod(f"{BIN}/fastq-dump", 0o755)
+# first half of the Hi-C reads as 'fasterq-dump --split-files' writes them (ACC_1.fastq, ACC_2.fastq)
+for r in (1, 2):
+    L = halves[r]
+    with open(f"{SRV}/ERR9000001_{r}.fastq", "w") as out:
+        for i in range(0, len(L), 4):
+            out.write(f"@ERR9000001.{i // 4 + 1} c{i // 4} length={len(L[i + 1]) - 1}\n{L[i + 1]}+\n{L[i + 3]}")
+with open(f"{BIN}/fasterq-dump", "w") as fh:
+    fh.write(f"#!/bin/sh\n# fake fasterq-dump --split-files ... -O DIR ACC\necho \"fasterq-dump $*\" >> {BIN}/calls.log\n"
+             f"while [ $# -gt 1 ]; do [ \"$1\" = -O ] && dir=$2; shift; done\n"
+             f"cp {SRV}/$1_1.fastq {SRV}/$1_2.fastq \"$dir\"/\n")
+os.chmod(f"{BIN}/fasterq-dump", 0o755)
 
 # --------------------------------------------------------------- server
 class Quiet(http.server.SimpleHTTPRequestHandler):
-    """Static files, and the ENA portal API (filereport?accession=ACC...) as asked by kontiguity and sralign."""
+    """Static files, and the ENA portal API (filereport?accession=ACC...) as asked by kontiguity."""
     def log_message(self, *a):
         pass
 
@@ -83,7 +85,12 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
 
 
 handler = functools.partial(Quiet, directory=SRV)
-httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+class Server(http.server.ThreadingHTTPServer):
+    def handle_error(self, request, client_address):   # aria2c closes the connections it no longer needs
+        pass
+
+
+httpd = Server(("127.0.0.1", 0), handler)
 port = httpd.server_address[1]
 threading.Thread(target=httpd.serve_forever, daemon=True).start()
 base = f"http://127.0.0.1:{port}"
@@ -143,14 +150,15 @@ rc = subprocess.run(["snakemake", "-s", f"{W}/Snakefile", "--configfile", f"{W}/
 subprocess.run(["kontiguity", "status", "-o", OUT], env=env)
 assert rc == 0, "workflow failed"
 calls = open(f"{BIN}/calls.log").read().splitlines()
-print("fastq-dump calls:", *calls, sep="\n  ")
-assert len(calls) == 2 and all("--readids" in c and c.endswith("ERR9000001") for c in calls), calls  # one per mate
+print("fasterq-dump calls:", *calls, sep="\n  ")
+assert len(calls) == 1 and "--split-files" in calls[0] and calls[0].endswith("ERR9000001"), calls  # once per run
 log = open(f"{OUT}/logs/kontiguity.log").read()
 assert "SRR0000001: " in log and "Logan contigs" in log
 for acc in ("ERR9000001", "ERR9000002"):      # each Hi-C run has half of the simulated pairs (mates selected)
     assert f"{acc}: 175,000 read pairs" in log, acc
-assert "--sra ERR9000004 --source ena" in log, "the one-part ENA run is not downloaded by sralign"
+assert log.count("[download:") == 4 and "ERR9000003: " in log and "MD5 checked" in log, "downloads"
+assert "downloaded reads deleted" in log and not glob.glob(f"{OUT}/**/downloads/*/*.fastq.gz", recursive=True)
 st = pd.read_csv(f"{OUT}/Saccharomyces_simulatus/Saccharomyces_simulatus.classification.tsv", sep="\t")
 print(st[["id", "length", "call", "hic_trans_contacts"]].head(6).to_string(index=False))
-print("mock streaming test: OK")
+print("mock download test: OK")
 httpd.shutdown()

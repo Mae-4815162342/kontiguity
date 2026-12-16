@@ -165,7 +165,7 @@ fi
 ok "kontiguity $have"
 
 # programs
-need=(sralign minimap2 samtools hicstuff cooler)
+need=(minimap2 samtools hicstuff cooler)
 tech_all="$(printf '%s' "$WGS_TECH" | tr 'A-Z' 'a-z')"
 case "$tech_all" in *short*|*auto*) need+=(megahit);; esac
 case "$tech_all" in *hifi*|*clr*|*ont*|*auto*) need+=(flye);; esac
@@ -299,10 +299,10 @@ case "$tech_all" in *hifi*|*clr*|*ont*)
   # very repeated organelles / rDNA can make it large
   [ "$mem" -lt $((16 * 1024**3)) ] && warn "long reads with < 16 GB of memory: Flye may run out of memory";;
 esac
-[ "$mem" -lt $((8 * 1024**3)) ] && warn "< 8 GB of memory: the sralign index of a large genome (> 500 Mb) may not fit"
+[ "$mem" -lt $((8 * 1024**3)) ] && warn "< 8 GB of memory: the minimap2 index of a large genome (> 500 Mb) may not fit"
 space_dir="${TMPDIR_K:-$OUTDIR}"; mkdir -p "$space_dir"
 free=$(( $(df -Pk "$space_dir" | awk 'NR==2{print $4}') * 1024 ))
-needd=$(( TOTAL / 2 + gsize * 6 ))       # reads are streamed: Hi-C BAM/pairs of one run + indexes + map
+needd=$(( TOTAL / 2 + gsize * 6 ))       # local reads read in place: Hi-C BAM/pairs of one run + indexes + map
 ok "reads $(human "$TOTAL"), free space in $space_dir: $(human "$free") (needs about $(human "$needd"))"
 [ "$free" -gt "$needd" ] || warn "probably not enough disk space: add --tmp-dir /a/bigger/disk, or -- --no-tmp"
 

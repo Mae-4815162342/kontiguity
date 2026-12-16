@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "kontiguity"
-version = "0.6.0"
+version = "0.7.0"
 authors = [
   { name="Maelys Delouis", email="maelys.delouis@pasteur.fr" },
 ]
@@ -35,7 +35,6 @@ dependencies = [
   "requests>=2.31",
   "cooler>=0.10.4",
   "hicstuff>=3.2.5",
-  "sralign>=0.2.4",
   "pysam",
   "biopython"
 ]

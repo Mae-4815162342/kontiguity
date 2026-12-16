@@ -1,5 +1,6 @@
 #!/bin/bash
-# Test kontiguity on a batch of Darwin Tree of Life species: species N to N+COUNT-1 of the DToL table.
+# Test kontiguity on a batch of species: species N to N+COUNT-1 of a species table, from the Darwin Tree of
+# Life (default) or from ENA / SRA for a clade:  DATABASE=ena CLADE=Amoebozoa bash dtol_batch.sh 1 5
 #
 #   bash dtol_batch.sh N COUNT            run the batch (Snakemake; SLURM or this machine, see EXECUTOR)
 #   bash dtol_batch.sh N COUNT dryrun     list the species of the batch and the jobs, run nothing
@@ -8,16 +9,23 @@
 #
 #   e.g.  bash dtol_batch.sh 1 5      species 1 to 5      bash dtol_batch.sh 6 5      species 6 to 10
 #
-# N counts from 1, in the order of the DToL table (one species may have several rows: one per assembly).
+# N counts from 1, in the order of the table (one species may have several rows: one per assembly).
 # All batches share one output directory: a batch already run is not redone (only its unfinished jobs),
 # and batches can follow each other or run at the same time (separate Snakemake runs, see LOCK below).
-# The DToL table is built at the first call (kontiguity dtol, needs internet) and then reused.
+# The table is built at the first call (kontiguity species, needs internet) and then reused.
 set -euo pipefail
 
 # ============================================================== TO EDIT
 OUTDIR="${OUTDIR:-$HOME/dtol_test}"                # results of every batch: <OUTDIR>/<Species>/, batches/, workflow/
-TABLE="${TABLE:-}"                              # an existing DToL table; "" = <OUTDIR>/dtol.tsv (built if missing)
-DTOL_OPTS=(--primary-only --wgs-tech hifi)   # options of 'kontiguity dtol' when the table is built
+DATABASE="${DATABASE:-dtol}"                    # dtol | ena (= sra): where the species come from
+CLADE="${CLADE:-}"                              # e.g. Amoebozoa, Saccharomycotina, 554915 (needed with ena)
+MAX_SPECIES="${MAX_SPECIES:-0}"                 # species in the table (0: all of the clade)
+TABLE="${TABLE:-}"                              # an existing table; "" = <OUTDIR>/<database>[_<clade>].tsv (built if missing)
+if [ "$DATABASE" = dtol ]; then
+    SPECIES_OPTS=(--primary-only --wgs-tech hifi)   # options of 'kontiguity species' when the table is built
+else
+    SPECIES_OPTS=(--max-runs 2)                     # ENA: at most 2 Hi-C and 2 WGS runs per species
+fi
 EXECUTOR="${EXECUTOR:-slurm}"                        # slurm | local
 PARTITION="${PARTITION:-<partition>}"                 # SLURM only
 ACCOUNT=""                              # SLURM account ("" if your cluster does not use one)
@@ -31,7 +39,7 @@ LOCAL_CORES=${LOCAL_CORES:-8}                           # EXECUTOR=local: cores 
 RES=()                                  # job resources, e.g. ("align-hic=16,32,24" "analyse=8,64,24")
 EXTRA=()                                # other kontiguity options, e.g. (--known 2micron.fa --min-mapq 20)
 # (OUTDIR, TABLE, EXECUTOR, PARTITION, LOCAL_CORES and TMP_DIR can also be set in the environment:
-#  EXECUTOR=local OUTDIR=~/test bash dtol_batch.sh 1 3)
+#  EXECUTOR=local OUTDIR=~/test bash dtol_batch.sh 1 3; DATABASE, CLADE, MAX_SPECIES too)
 # ====================================================================
 
 usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
@@ -48,12 +56,13 @@ LAST=$((N + COUNT - 1))
 mkdir -p "$OUTDIR/batches"
 OUTDIR=$(cd "$OUTDIR" && pwd)
 B="$OUTDIR/batches/batch_${N}-${LAST}"
-TABLE=${TABLE:-$OUTDIR/dtol.tsv}
+TABLE=${TABLE:-$OUTDIR/${DATABASE}${CLADE:+_${CLADE// /_}}.tsv}
 
-# ---------------------------------------------------------------- the DToL table (once)
+# ---------------------------------------------------------------- the species table (once)
 if [ ! -s "$TABLE" ]; then
-    echo "==> building the DToL table $TABLE"
-    kontiguity dtol -o "$TABLE" "${DTOL_OPTS[@]}" -v
+    echo "==> building the species table $TABLE ($DATABASE${CLADE:+, clade $CLADE})"
+    kontiguity species --database "$DATABASE" ${CLADE:+--clade "$CLADE"} --max-species "$MAX_SPECIES" \
+        -o "$TABLE" "${SPECIES_OPTS[@]}" -v
 fi
 
 # ---------------------------------------------------------------- the batch: rows of species N..LAST
@@ -179,5 +188,17 @@ set -e
 el=$(( $(date +%s) - start ))
 echo "==> batch $N-$LAST: $([ $rc -eq 0 ] && echo done || echo "FAILED (code $rc)") in $((el / 3600)) h $((el % 3600 / 60)) min"
 bash "$0" "$N" "$COUNT" report
-[ $rc -eq 0 ] || echo "failed jobs: grep -l -i error $OUTDIR/workflow/logs/*.log ; run the same command again to resume" >&2
+if [ $rc -ne 0 ]; then
+    # the error of every job of this run that failed: end of its log
+    n=0
+    for f in $(find "$OUTDIR/workflow/logs" -name '*.log' -newermt "@$start" 2>/dev/null | sort); do
+        grep -q -E "FAILED|Traceback|Error" "$f" || continue
+        n=$((n + 1)); [ $n -le 5 ] || continue
+        echo; echo "----- failed job: $f"
+        grep -E "FAILED|Error|error" "$f" | grep -v "^\s*$" | tail -3
+        echo "  ..."; tail -15 "$f" | sed 's/^/  /'
+    done >&2
+    [ $n -gt 5 ] && echo "($n failed jobs, 5 shown)" >&2
+    echo "failed jobs: grep -l -i error $OUTDIR/workflow/logs/*.log ; run the same command again to resume" >&2
+fi
 exit $rc

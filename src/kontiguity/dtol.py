@@ -87,58 +87,77 @@ def _tax_ids(tax):
     return [t for t in re.split(r"[^0-9]+", _txt(tax)) if t]
 
 
-ENA_PAGE = 5000      # records per ENA search request: a species with tens of thousands of runs (model organisms)
-                     # in one answer was cut by the server (truncated JSON)
+# the only read runs used (see _strategy): asked for these only, so that a species with hundreds of thousands
+# of runs (Arabidopsis thaliana: 285,620, mostly RNA-Seq) does not get an answer cut by ENA
+RUN_STRATEGIES = ("WGS", "WGA", "Hi-C")
 
 
-def _ena(result, tax_id, fields, tries=4, page=None):
-    """ENA portal search by taxon (or several taxa), in pages of ENA_PAGE records (sorted by the first field,
-    offset); fields that ENA does not know are dropped one by one, transient errors (5xx, 429, timeouts, an
-    answer cut before its end) are retried. Raises RuntimeError on failure."""
+def _ena(result, tax_id, fields, tries=4, strategies=None, tree=False, limit=0):
+    """ENA portal search by taxon (or several taxa), restricted to some library strategies when given; fields
+    that ENA does not know are dropped one by one, transient errors (5xx, 429, timeouts) are retried. An answer
+    cut by the server (not JSON) is asked again, then strategy by strategy (ENA takes no offset: no pages).
+    Raises RuntimeError on failure."""
     import time
-    page = page or ENA_PAGE
     ids = _tax_ids(tax_id)
     if not ids:
         return []
-    query = " OR ".join(f"tax_eq({t})" for t in ids)
+    taxa = " OR ".join(f"tax_{'tree' if tree else 'eq'}({t})" for t in ids)   # tree: the taxon and below
     fields = list(fields)
-    attempt, records = 0, []
+    state = {"attempt": 0, "cuts": 0}
 
-    def retry(why):
-        nonlocal attempt
-        attempt += 1
-        if attempt >= tries:
-            raise RuntimeError(f"ENA search failed ({result}, {query}, offset {len(records)}): {why}")
-        time.sleep(2 * attempt)
+    def query(strats):
+        if not strats:
+            return taxa
+        return f"({taxa}) AND (" + " OR ".join(f'library_strategy="{x}"' for x in strats) + ")"
 
-    while fields:
-        try:
-            r = requests.get(ENA_SEARCH, params=dict(result=result, query=query, fields=",".join(fields),
-                                                      format="json", limit=page, offset=len(records),
-                                                      sortFields=fields[0]), timeout=120)
-        except requests.RequestException as e:
-            retry(e)
-            continue
-        if r.status_code == 204 or not r.text.strip():
-            break
-        if r.status_code == 400 and len(fields) > 1:   # unknown field: retry without the last optional one
-            fields, records = fields[:-1], []
-            continue
-        if r.status_code >= 500 or r.status_code == 429:
-            retry(f"HTTP {r.status_code}")
-            continue
-        if r.status_code != 200:
-            raise RuntimeError(f"ENA search failed ({result}, {query}): HTTP {r.status_code} {r.text[:200]}")
-        try:
-            got = r.json()
-        except ValueError:                             # answer cut by the server
-            retry(f"not JSON ({len(r.text):,} characters): {r.text[:120]} ... {r.text[-80:]}")
-            continue
-        records += got
-        attempt = 0
-        if len(got) < page:
-            break
-    return records
+    def search(q):
+        """The records of one query; None when its answer stays cut."""
+        nonlocal fields
+        cuts = 0
+        while fields:
+            try:
+                r = requests.get(ENA_SEARCH, params=dict(result=result, query=q, fields=",".join(fields),
+                                                          format="json", limit=limit), timeout=300)
+            except requests.RequestException as e:
+                why = e
+            else:
+                if r.status_code == 204 or not r.text.strip():
+                    return []
+                if r.status_code == 400 and len(fields) > 1 and "field" in r.text.lower():
+                    fields = fields[:-1]              # unknown field: retry without the last optional one
+                    continue
+                if r.status_code == 200:
+                    try:
+                        return r.json()
+                    except ValueError:                # answer cut by the server
+                        cuts += 1
+                        if cuts >= 2:
+                            return None
+                        why = f"answer cut ({len(r.text):,} characters)"
+                elif r.status_code >= 500 or r.status_code == 429:
+                    why = f"HTTP {r.status_code}"
+                else:
+                    raise RuntimeError(f"ENA search failed ({result}, {q}): HTTP {r.status_code} {r.text[:200]}")
+            state["attempt"] += 1
+            if state["attempt"] >= tries:
+                raise RuntimeError(f"ENA search failed ({result}, {q}): {why}")
+            time.sleep(2 * state["attempt"])
+        return []
+
+    got = search(query(strategies))
+    if got is not None:
+        return got
+    if strategies and len(strategies) > 1:             # one strategy at a time
+        out = []
+        for x in strategies:
+            part = search(query([x]))
+            if part is None:
+                break
+            out += part
+        else:
+            return out
+    raise RuntimeError(f"ENA search failed ({result}, {query(strategies)}): the answer is cut by ENA every time "
+                       f"(too many records)")
 
 
 _PORTAL_DETAIL = {"ok": 0, "failed": 0}
@@ -160,7 +179,7 @@ def _detail(url, src, name):
     tax = _txt(src.get("tax_id") or src.get("taxId"))
     if not tax:
         return [], [], "none"
-    runs = _ena("read_run", tax, RUN_FIELDS)
+    runs = _ena("read_run", tax, RUN_FIELDS, strategies=RUN_STRATEGIES)
     asms = _ena("assembly", tax, ASM_FIELDS)
     for a in asms:   # accession with its version, as in the portal
         if a.get("accession") and "." not in a["accession"] and a.get("version"):
@@ -355,19 +374,37 @@ def records_to_table(records, ref_policy="all", primary_only=False, wgs_techs=No
     return pd.DataFrame(rows, columns=COLUMNS)
 
 
+def _in_clade(records, clade, threads, logger):
+    """The portal records whose taxon is in the clade (ENA taxonomy lineage of their tax_id)."""
+    from kontiguity import insdc
+    t = insdc.taxon(clade)
+    tax = lambda rec: _txt(rec.get("_source", rec).get("tax_id") or rec.get("_source", rec).get("taxId"))
+    keep = insdc.in_clade([tax(r) for r in records], t, threads)
+    out = [r for r in records if tax(r) in keep]
+    if logger:
+        logger.info(f"[dtol] clade {t['name']} (taxid {t['tax_id']}): {len(out)} of {len(records)} portal records")
+    return out
+
+
 def dtol_table(out, url, ref_policy="all", primary_only=False, wgs_techs=None, species=None, max_records=None,
-               threads=8, json_dump=None, from_json=None, logger=None):
+               threads=8, json_dump=None, from_json=None, logger=None, clade=None, max_species=0):
+    """clade: keep the species of this clade (name or taxonomy id); max_species: at most this many species
+    (in the order of the portal list, after every other filter)."""
     import os
     if from_json:
         with open(from_json) as fh:
             data = json.load(fh)
         records = data.get("results", data) if isinstance(data, dict) else data
+        if clade:
+            records = _in_clade(records, clade, threads, logger)
         if enrich(records, url, threads, logger) and json_dump:   # dump of the new portal list: completed
             with open(json_dump + ".part", "w") as fh:
                 json.dump(records, fh)
             os.replace(json_dump + ".part", json_dump)
     else:
         records = fetch_all(url, threads=threads, max_records=max_records, logger=logger)
+        if clade:
+            records = _in_clade(records, clade, threads, logger)
         enrich(records, url, threads, logger)
         if json_dump and records:
             with open(json_dump + ".part", "w") as fh:
@@ -375,6 +412,8 @@ def dtol_table(out, url, ref_policy="all", primary_only=False, wgs_techs=None, s
             os.replace(json_dump + ".part", json_dump)
     stats = {}
     df = records_to_table(records, ref_policy, primary_only, wgs_techs, species, stats)
+    if max_species and not df.empty:
+        df = df[df.name.isin(list(dict.fromkeys(df.name))[:max_species])]
     if df.empty:   # never replace an existing table by an empty one; say where the species were lost
         raise EmptyTable(funnel(stats, ref_policy, primary_only, wgs_techs, species)
                          + (f"\n{out} left unchanged." if os.path.exists(out) else ""))

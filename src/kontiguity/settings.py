@@ -15,11 +15,11 @@ import yaml
 
 # Steps, in order. Each one leaves a marker; a job (below) runs several of them and skips those done.
 #   prepare    reference (local FASTA or ENA assembly), sequence types, index for the WGS alignment
-#   align_wgs  one WGS run (or part of a run) streamed and aligned on the reference -> read bin   [per run]
+#   align_wgs  one WGS run (or part of a run) downloaded and aligned on the reference -> read bin [per run]
 #   assemble   Logan contigs + read bins pooled per technology and assembled (MEGAHIT / Flye)
 #   filter     contigs re-aligned on the reference, sorted, deduplicated -> new reference
-#   index      sralign index and restriction fragments of the new reference
-#   align_hic  one Hi-C run (or part) streamed, cut at the ligation junction, aligned (sralign),
+#   index      minimap2 index and restriction fragments of the new reference
+#   align_hic  one Hi-C run (or part) downloaded, cut at the ligation junction, aligned (minimap2),
 #              hicstuff from the BAM files -> sorted pairs                                        [per run]
 #   map        pairs of every run merged, PCR duplicates removed, .mcool (cooler)
 #   classify   contact-profile classification of the contigs
@@ -59,14 +59,23 @@ DEFAULTS = {
         # when its gzip stream is checked; it is then done again, up to download_attempts times
         "download_attempts": 5,
     },
-    # ---------------------------------------------------------------- reads (never downloaded: streamed)
+    # ---------------------------------------------------------------- reads
     "reads": {
-        # auto: ENA fastq.gz streamed over HTTPS; runs that ENA does not serve: fastq-dump --stdout (sra-tools)
+        # auto: ENA fastq.gz (aria2c); runs that ENA does not serve: fasterq-dump (sra-tools)
         "source": "auto",
         # a run with more bases than this is aligned in several jobs ("parts": read i goes to part i % n,
-        # each part streams the whole run and aligns its share), so that every job stays well under 24 h
+        # each part reads the downloaded run and aligns its share), so that every job stays well under 24 h
         "max_gb_per_job": 200,
-        "curl_retries": 30,              # reconnections of a read stream (each resumes where it stopped)
+    },
+    # ---------------------------------------------------------------- read downloads (aria2c, fasterq-dump)
+    "download": {
+        "connections": 8,                # aria2c -x / -s (one after a bad resume of the server)
+        "attempts": 5,                   # aria2c runs per file (each resumes the previous one)
+        "tries": 20,                     # aria2c --max-tries (reconnections inside one run)
+        "retry_wait": 30,                # s
+        "timeout": 120,                  # s
+        "lowest_speed": "10K",           # a connection slower than this is dropped and opened again
+        "keep": False,                   # keep the downloaded reads once no step needs them
     },
     # ---------------------------------------------------------------- Logan
     "logan": {
@@ -75,24 +84,19 @@ DEFAULTS = {
         "skip_reads_if_available": True,
         "url": "https://s3.amazonaws.com/logan-pub/c/{acc}/{acc}.contigs.fa.zst",
     },
-    # ---------------------------------------------------------------- read alignment (sralign)
+    # ---------------------------------------------------------------- read alignment (minimap2)
     "align": {
-        # short reads: sralign (https://github.com/Mae-4815162342/sralign), bowtie2 presets and MAPQ.
-        # WGS read bin: local mode (10x barcodes and adapters are clipped instead of failing the read)
-        "wgs_preset": "sensitive-local",
-        # Hi-C: reads cut at their first ligation junction (5' part = their own restriction fragment),
-        # then aligned end to end; protocols without junction motif (dnase, mnase: Omni-C, Micro-C) are
-        # aligned in local mode instead. Mates are aligned separately (single-end), as hicstuff does.
+        # minimap2 presets: short reads (WGS read bin, Hi-C) -x sr; long reads map-hifi / map-pb / map-ont
+        "presets": {"short": "sr", "hifi": "map-hifi", "clr": "map-pb", "ont": "map-ont"},
+        "minimap2_opts": "",             # added to every minimap2 command
+        # Hi-C: reads cut at their first ligation junction (5' part = their own restriction fragment);
+        # mates aligned separately (single-end), as hicstuff does; protocols without junction motif (dnase,
+        # mnase: Omni-C, Micro-C) are aligned uncut
         "hic_trim": True,
         "hic_trim_min_len": 20,
-        "hic_preset": "very-sensitive",
-        "hic_preset_no_motif": "very-sensitive-local",
-        "min_mapq": 10,                  # hicstuff -q: 30 before kontiguity 0.6 (iterative / cutsite mapping)
-        "gpu": "auto",                   # sralign --gpu
-        # long reads (HiFi, CLR, ONT): sralign too, local mode; unmapped reads and reads with less than 50 %
-        # of their length aligned (a read spanning a sequence absent from the reference is clipped) go to
-        # the read bin
-        "long_read_preset": "very-sensitive-local",
+        "min_mapq": 10,                  # hicstuff -q
+        # long reads: unmapped reads and reads with less than 50 % of their length aligned (a read spanning
+        # a sequence absent from the reference is clipped) go to the read bin
         "long_read_max_aligned": 0.5,
     },
     # ---------------------------------------------------------------- retrieve (assembly)
@@ -220,6 +224,7 @@ DEFAULTS = {
                            "&fields=run_accession,fastq_ftp,fastq_md5,fastq_bytes,library_layout,instrument_platform,"
                            "read_count,base_count&format=tsv"),
         "ena_fasta": "https://www.ebi.ac.uk/ena/browser/api/fasta/{acc}?download=true&gzip=true",
+        "ncbi_genomes": "https://ftp.ncbi.nlm.nih.gov/genomes/all",     # assemblies that ENA does not serve
         "dtol": "https://portal.darwintreeoflife.org/api/data_portal",
     },
 }
@@ -240,7 +245,9 @@ def deep_update(base, new):
 # modes): dropped from saved configurations, the new defaults apply
 _REMOVED = {None: ("slurm", "chunks", "load"),
             "retrieve": ("aligner", "long_read_max_aligned"),
-            "map": ("aligner", "mapping", "min_mapq", "sort_memory_chunks")}
+            "map": ("aligner", "mapping", "min_mapq", "sort_memory_chunks"),
+            "reads": ("curl_retries",),                              # 0.6: streams -> downloads (0.7)
+            "align": ("wgs_preset", "hic_preset", "hic_preset_no_motif", "gpu", "long_read_preset")}  # sralign
 
 
 def _migrate(saved):
